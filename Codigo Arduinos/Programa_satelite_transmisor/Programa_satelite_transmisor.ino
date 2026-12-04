@@ -282,7 +282,7 @@ void simularOrbita(double inclination, int ecef) {
 
     // Envía las coordenadas con el código 18 ("18:X:Y:Z") y checksum mediante enviarMensaje()
     enviarMensaje("18:" + String(x, 2) + ":" + String(y, 2) + ":" + String(z, 2));
-    nextUpdateOrbita = currentTime + MILLIS_BETWEEN_UPDATES;    // ORBITA // Programa el instante de la próxima actualización orbital (dentro de 1000 ms)
+    nextUpdateOrbita = currentTime + MILLIS_BETWEEN_UPDATES;    // Programa el instante de la próxima actualización orbital (dentro de 1000 ms)
   }
 }
 
