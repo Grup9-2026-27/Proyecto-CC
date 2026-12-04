@@ -1,21 +1,21 @@
 INTRODUCCIÓN:
 
-Somos el grupo 9, integrado por Pau Gabrysiak, Néstor Lombarte e Irati Vinyets. Esta entrega es la Versión 2 del proyecto realizado en clase.
+Somos el grupo 9, integrado por Pau Gabrysiak, Néstor Lombarte e Irati Vinyets. Esta entrega es la Versión 3 del proyecto realizado en clase.
 
 <img width="303.2" height="202.4" alt="IMG_4285" src="https://github.com/user-attachments/assets/50ac5124-b5fe-4102-b2ae-ab16fe377565" />
 
 
 INFORMACIÓN SOBRE LA ENTREGA:
 
-El objetivo de este proyecto es desarrollar una simulación de un sistema de comunicación entre un satélite y una estación de tierra mediante el uso de programación en Python y Arduino. El sistema permite simular el envío de información sobre las condiciones de temperatura y humedad del satélite, así como la comunicación entre ambos dispositivos.
+El objetivo de este proyecto es desarrollar una simulación de un sistema de comunicación entre un satélite y una estación de tierra mediante el uso de programación en Python y Arduino. El sistema permite simular el envío de información sobre las condiciones ambientales en las que se encuentra el satélite y su órbita, así como la comunicación entre ambos dispositivos.
 
-Para llevar a cabo el proyecto, se han desarrollado tres códigos diferentes: uno en Python y dos en Arduino. Cada uno de ellos desempeña una función específica dentro del sistema y, en conjunto, permiten establecer la comunicación entre el satélite, la estación terrestre y el ordenador.
+Para llevar a cabo esta parte del proyecto, se han ampliado los tres códigos que tenemos: uno en Python y dos en Arduino. Cada uno de ellos desempeña una función específica dentro del sistema y, en conjunto, permiten establecer la comunicación entre el satélite, la estación terrestre y el ordenador.
 
-El primer código de Arduino corresponde al Arduino Satélite, que actúa como transmisor. Su función principal es recopilar los datos de temperatura, humedad y distancia y enviarlos a través del canal de comunicación mySerial. De esta manera, el satélite puede transmitir la información a la estación terrestre.
+El primer código de Arduino corresponde al Arduino Satélite, que actúa como transmisor. Su función principal es recopilar los datos de temperatura, humedad, distancia y órbita y enviarlos a través del canal de comunicación mySerial. De esta manera, el satélite puede transmitir la información a la estación terrestre.
 
 El segundo código corresponde al Arduino Tierra, que funciona como receptor. Este dispositivo se comunica con el satélite, recibe los datos transmitidos mediante mySerial y permite que la información llegue al ordenador para su posterior procesamiento y visualización. También incluye el sistema de alarmas, que consisten en el encendido de un led si se detectan fallos en la comunicación entre Arduinos, en el sensor de temperatura y humedad o en el sensor ultrasónico (cada tipo de fallo tiene su propio led), además de la activación de una alarma sonora si el usuario no muestra señales de haber visto el aviso que aparece en la interfaz grafica.
 
-Por último, el código desarrollado en Python establece la comunicación entre el ordenador y el Arduino Tierra. Además, se encarga de configurar y controlar una interfaz gráfica de usuario, diseñada para facilitar la interacción con el sistema. Mediante esta interfaz el usuario puede consultar y controlar la información recibida además de confirmar la visualización de las alarmas. Algunos de los controles que aparecen en esta interfaz son la posibilidad de iniciar, pausar y reanudar la entrada de datos del sensor de humedad y temperatura y decidir donde se realiza el cálculo de la media de temperaturas.
+Por último, el código desarrollado en Python establece la comunicación entre el ordenador y el Arduino Tierra. Además, se encarga de configurar y controlar una interfaz gráfica de usuario, diseñada para facilitar la interacción con el sistema. Mediante esta interfaz el usuario puede consultar y controlar la información recibida además de confirmar la visualización de las alarmas. Algunos de los controles que aparecen en esta interfaz son la posibilidad de iniciar, pausar y reanudar la entrada de datos del sensor de humedad y temperatura, decidir donde se realiza el cálculo de la media de temperaturas. En esta versión la interfaz también incluye un radar que muestra la proximidad de objetos a tiempo real, una representación del movimiento orbital del satélite alrededor de la Tierra y la posibilidad de ver una ventana con la lista de sucesos.
 
 Además de los tres códigos principales, el proyecto incluye cuatro tests unitarios cuyo objetivo es comprobar que los diferentes componentes de los códigos de Arduino funcionan correctamente y que las conexiones necesarias están bien establecidas. Estos tests permiten verificar el funcionamiento de los elementos individuales del sistema y detectar posibles errores antes de realizar pruebas del conjunto completo.
 
@@ -29,7 +29,7 @@ Los cuatro tests unitarios desarrollados en la versión 1 del proyecto son los s
 
 - Sensor de temperatura y humedad: verifica que el sensor funciona correctamente y está bien conectado, permitiendo obtener los datos ambientales necesarios para la simulación.
 
-En la versión 2 se han desarrollado nuevos tests unitarios para comprobar el correcto funcionamiento de las elementos incorporados en esta etapa, estructurados en dos tests individuales y una carpeta específica dedicada al sistema de alarmas que agrupa tres tests distintos:
+En la versión 2 se desarrollaron nuevos tests unitarios para comprobar el correcto funcionamiento de los elementos incorporados en esta etapa, estructurados en dos tests individuales y una carpeta específica dedicada al sistema de alarmas que agrupa tres tests distintos:
 
 - Sensor ultrasónico: comprueba que el sensor de distancia funciona correctamente y está bien conectado, permitiendo realizar mediciones fiables.
 
@@ -41,6 +41,8 @@ En la versión 2 se han desarrollado nuevos tests unitarios para comprobar el co
   - Alarma por fallo del sensor de temperatura y humedad: comprueba que el sistema detecta y notifica correctamente un error de lectura en el sensor.
 
   - Alarma por fallo del sensor ultrasónico: valida que el sistema dispara el aviso correspondiente ante fallos o lecturas fuera de rango en el sensor de distancia.
+
+Para la versión 3 no ha sido necesaria la creación de ningun test unitario ya que las nuevas incorporaciones se encuentran mayoritariamente en la interfaz gráfica y la comprobación de la correcta comunicación entre Arduinos a través del LoRa se realiza con el test unitario de alarma por fallo de comunicación.
 
 La integración de los tres códigos constituye la base del funcionamiento del proyecto. Para conseguirlo, es necesario que los dos programas de Arduino gestionen correctamente la transmisión y recepción de los datos, mientras que Python se encarga de interpretar la información recibida y presentarla de manera visual y accesible. Asimismo, los tests unitarios permiten comprobar por separado el funcionamiento de los componentes principales y facilitan la identificación de posibles fallos.
 
@@ -55,7 +57,7 @@ El uso de la IA se ha estructurado en los siguientes puntos clave:
 
   - mySerial.readStringUntil('\n'): Para asegurar una lectura completa de los comandos procedentes del PC hasta encontrar el carácter de fin de línea.
 
-  En la segunda versión:
+  En la segunda y la tercera versión:
   - comando.indexOf( , ): En nuestro caso usada para buscar la posición del carácter ':' que separa código y valor.
 
   - comando.substring( , ).toInt(): Para extraer y convertir a un número entero el código de la orden recibida.
