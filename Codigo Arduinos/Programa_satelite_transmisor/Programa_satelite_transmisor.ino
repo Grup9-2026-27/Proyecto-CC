@@ -52,9 +52,21 @@ int estadoUltrasonico = 0;        // Controla en qué fase del disparo estamos (
 long nextMicrosSensorU = 0;       // Marca de tiempo en microsegundos para el pulso
 bool enviarDist = true;           // Controla si el satélite envía datos de distancia (código 12 y 14)
 
-// =========================================================================
-// FUNCIONES AUXILIARES (VOID)
-// =========================================================================
+// Constantes de la orbita
+const double G = 6.67430e-11;                      // Constante de gravitación universal (m^3 kg^-1 s^-2)
+const double M = 5.97219e24;                       // Masa total de la Tierra (kg)
+const double R_EARTH = 6371000;                    // Radio medio de la Tierra (m)
+const double ALTITUDE = 400000;                    // Altitud de la órbita circular sobre la superficie terrestre (m)
+const double EARTH_ROTATION_RATE = 7.2921159e-5;   // Velocidad angular de rotación de la Tierra sobre su eje (rad/s)
+const unsigned long MILLIS_BETWEEN_UPDATES = 1000; // Tiempo en milisegundos entre cada cálculo y envío de posición orbital (1 s)
+const double TIME_COMPRESSION = 90.0;              // Factor de aceleración del tiempo (90x: simula una órbita de ~90 min en ~1 min)
+
+unsigned long nextUpdateOrbita;                    // Marca de tiempo (en ms) en la que corresponde calcular la siguiente posición orbital
+double real_orbital_period;                        // Periodo orbital real en segundos calculado mediante la tercera ley de Kepler
+double r_orbita;                                   // Radio total de la órbita desde el centro de la Tierra (R_EARTH + ALTITUDE, en m)
+
+
+// FUNCIONES 
 
 // Calcula la suma de todos los bytes del mensaje truncada a 1 byte (0-255)
 byte calcularChecksum(String msg) {
@@ -71,7 +83,7 @@ void enviarMensaje(String msg) {
   String tramaCompleta = msg + "*" + String(cs);  // Añade "*<checksum>" al final
 
   miServo.detach();
-  mySerial.println(tramaCompleta);                // Envía la trama con el checksum al final
+  mySerial.println(tramaCompleta);  // Envía la trama con el checksum al final
   miServo.attach(SERVOPIN);
   miServo.write(anguloActual);
 
@@ -94,7 +106,7 @@ void procesarOrdenesTierra() {
     String comando = mySerial.readStringUntil('\n');        // Lee el mensaje completo hasta el salto de línea
     comando.trim();                                         // Elimina espacios en blanco o saltos de línea sobrantes
     int fin = comando.indexOf(':', 0);                      // Busca la posición del carácter ':' que separa código y valor
-    
+
     if (fin != -1) {                                        // Verifica que el mensaje recibido tenga un formato válido con ':'
       int codigo = comando.substring(0, fin).toInt();       // Extrae y convierte a entero el código de la orden recibida
       
@@ -250,9 +262,29 @@ void gestionarUltrasonico() {
   }
 }
 
-// =========================================================================
-// SETUP Y LOOP PRINCIPAL
-// =========================================================================
+// Función que controla el tiempo, calcula (X, Y, Z) y envía la órbita a Tierra
+void simularOrbita(double inclination, int ecef) {
+  unsigned long currentTime = millis();                         // Obtiene el tiempo actual desde el arranque del Arduino (en ms)
+  if (currentTime >= nextUpdateOrbita) {                        // Comprueba si ha pasado el intervalo de actualización (1000 ms)
+    double time = (currentTime / 1000.0) * TIME_COMPRESSION;    // Convierte ms a segundos y aplica la compresión temporal (90x)
+    double angle = 2 * PI * (time / real_orbital_period);       // Calcula el ángulo orbital recorrido en radianes (2*pi*t/T)
+    double x = r_orbita * cos(angle);                           // Proyección en el eje X (apunta hacia el ecuador, en metros)
+    double y = r_orbita * sin(angle) * cos(inclination);        // Proyección en el eje Y (apunta al meridiano de Greenwich, en metros)
+    double z = r_orbita * sin(angle) * sin(inclination);        // Proyección en el eje Z (polo norte; vale 0 si inclinación = 0)
+
+    if (ecef) {                                                 // Si ecef=1, aplica la rotación de la Tierra sobre su eje (sistema fijo a Tierra)
+      double theta = EARTH_ROTATION_RATE * time;                // Ángulo que ha girado la Tierra en ese tiempo
+      double x_ecef = x * cos(theta) - y * sin(theta);          // Nueva coordenada X compensando la rotación terrestre
+      double y_ecef = x * sin(theta) + y * cos(theta);          // Nueva coordenada Y compensando la rotación terrestre
+      x = x_ecef;                                               // Actualiza X con el valor rotado
+      y = y_ecef;                                               // Actualiza Y con el valor rotado
+    }
+
+    // Envía las coordenadas con el código 18 ("18:X:Y:Z") y checksum mediante enviarMensaje()
+    enviarMensaje("18:" + String(x, 2) + ":" + String(y, 2) + ":" + String(z, 2));
+    nextUpdateOrbita = currentTime + MILLIS_BETWEEN_UPDATES;    // ORBITA // Programa el instante de la próxima actualización orbital (dentro de 1000 ms)
+  }
+}
 
 void setup() {
   Serial.begin(9600);    // Inicia la comunicación serie con el PC 
@@ -266,18 +298,24 @@ void setup() {
   pinMode(TRIGPIN, OUTPUT);    
   pinMode(ECHOPIN, INPUT);    
   digitalWrite(TRIGPIN, LOW);  
+
+  // Inicialización de los parámetros físicos de la órbita circular
+  r_orbita = R_EARTH + ALTITUDE;                                    // Calcula el radio orbital sumando radio terrestre y altitud (6.771.000 m)
+  real_orbital_period = 2 * PI * sqrt(pow(r_orbita, 3) / (G * M));  // Calcula el periodo orbital real en segundos: T = 2*pi*sqrt(r^3 / GM)
   
-  nextMillis1 = millis() + interval1;              // Programa la primera lectura del DHT11
-  nextMillisHB = millis() + intervalHB;            // Programa el primer envío de latido
-  nextMillisSensorU = millis() + intervalSensorU;  // Programa la primera medición ultrasónica
-  nextMillisServo = millis() + intervalServo;      // Programa el primer paso de giro del servo
+  nextMillis1 = millis() + interval1;                  // Programa la primera lectura del DHT11
+  nextMillisHB = millis() + intervalHB;                // Programa el primer envío de latido
+  nextMillisSensorU = millis() + intervalSensorU;      // Programa la primera medición ultrasónica
+  nextMillisServo = millis() + intervalServo;          // Programa el primer paso de giro del servo
+  nextUpdateOrbita = millis() + MILLIS_BETWEEN_UPDATES;// Programa la primera actualización de posición orbital
 }
 
 void loop() {
-  gestionarLed();
-  procesarOrdenesTierra();
-  enviarLatido();
-  gestionarSensorDHT11();
-  moverServomotor();
-  gestionarUltrasonico();
+  gestionarLed();           // Llama a la función que gestiona el led de comunicaciones
+  procesarOrdenesTierra();  // Llama a la función que procesa las órdenes recibidas de tierra
+  enviarLatido();           // Llama a la función que envía el latido
+  gestionarSensorDHT11();   // Llama a la función que gestiona el sonsor de temperatura y humedad
+  moverServomotor();        // Llama a la función que mueve el Servo
+  gestionarUltrasonico();   // Llama a la función que gestiona el sensor ultrasonico
+  simularOrbita(0, 0);      // Llama a la función de órbita (inclinación 0 = ecuatorial, ecef 0 = inercial)
 }
