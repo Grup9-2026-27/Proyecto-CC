@@ -17,6 +17,7 @@ bool alarmaDist = false;    // Indica si la alarma del sensor de distancia ya es
 bool comCaida = false;      // Indica si la comunicación ha caído
 
 const int buzzer = 5;        // Zumbador activo en el pin 5
+bool buzzerSilenciado = false; // Si es true, el buzzer no sonará aunque salten alarmas
 
 void setup() {  
   mySerial.begin(9600);  // Inicia la comunicación serie con el satélite a 9600 baudios
@@ -53,18 +54,18 @@ void loop() {
       digitalWrite(ledFallo, HIGH);      // Enciende el LED de alarma del sensor DHT11
       if (!alarmaSensor) {               // Si la alarma acústica aún no había saltado
         alarmaSensor = true;             // Registra que el sensor DHT11 está en estado de alarma
-        digitalWrite(buzzer, HIGH);      // Activa el zumbador acústico de alerta
+        if (!buzzerSilenciado) digitalWrite(buzzer, HIGH); // Activa el zumbador solo si no está silenciado
       }
     } else if (codigo == 1) {            // Código 1: datos correctos de temperatura y humedad
       digitalWrite(ledFallo, LOW);       // Apaga el LED de fallo del DHT11 al recibir datos válidos
       alarmaSensor = false;              // Restablece el estado de alarma del sensor DHT11
     } else if (codigo == 2) {            // Código 2: 3 medias consecutivas > límite en satélite
-      digitalWrite(buzzer, HIGH);        // Activa el zumbador por alarma de sobretemperatura
+      if (!buzzerSilenciado) digitalWrite(buzzer, HIGH);   // Activa el zumbador solo si no está silenciado
     } else if (codigo == 13) {           // Código 13: fallo confirmado del sensor de distancia
       digitalWrite(ledFalloDist, HIGH);  // Enciende el LED de alarma del sensor ultrasónico
       if (!alarmaDist) {                 // Si la alarma acústica de distancia no estaba activa
         alarmaDist = true;               // Registra que el sensor de distancia está en alarma
-        digitalWrite(buzzer, HIGH);      // Activa el zumbador acústico de alerta
+        if (!buzzerSilenciado) digitalWrite(buzzer, HIGH); // Activa el zumbador solo si no está silenciado
       }
     } else if (codigo == 11) {                                  // Datos de distancia recibidos
       int segonDosPunts = data.indexOf(':', fin + 1);           // Busca el segundo ':' que separa el ángulo de la distancia
@@ -88,7 +89,7 @@ void loop() {
   if (esperandoCom && (millis() >= nextTimeoutCom)) {
     digitalWrite(ledCom, HIGH);                     // Enciende el LED de alarma de pérdida de comunicación
     Serial.println("6:Fallo de comunicacion");      // Notifica a Python con código 6 que se ha perdido el enlace
-    digitalWrite(buzzer, HIGH);                     // Activa el zumbador acústico de alerta
+    if (!buzzerSilenciado) digitalWrite(buzzer, HIGH); // Activa el zumbador solo si no está silenciado
     comCaida = true;                                // Marca el estado de la comunicación como caída
     esperandoCom = false;                           // Detiene la comprobación hasta que vuelva a entrar un mensaje
   }
@@ -97,11 +98,18 @@ void loop() {
   if (Serial.available()) {                          // Comprueba si Python ha enviado alguna orden 
     String mensajePC = Serial.readStringUntil('\n'); // Lee la orden recibida desde Python hasta el salto de línea
     mensajePC.trim();                                // Elimina espacios y saltos de línea sobrantes
-    if (mensajePC.startsWith("7:")) {                // Código 7 desde PC: orden para silenciar el zumbador
+    if (mensajePC.startsWith("7:")) {                // Código 7 desde PC: orden para silenciar el zumbador tras aceptar alarma
       digitalWrite(buzzer, LOW);                     // Apaga el zumbador acústico
     } else if (mensajePC.startsWith("2:")) {         // Código 2 desde PC: orden para activar el zumbador (alarma en tierra)
-      digitalWrite(buzzer, HIGH);                    // Enciende el zumbador acústico
-    } else {                                         // Cualquier otra orden (ej. 3:, 4:, 9:, 10:) va dirigida al satélite
+      if (!buzzerSilenciado) {
+        digitalWrite(buzzer, HIGH);                  // Enciende el zumbador solo si no está silenciado
+      }
+    } else if (mensajePC.startsWith("23:")) {        // Código 23 desde PC: silenciar buzzer globalmente
+      buzzerSilenciado = true;
+      digitalWrite(buzzer, LOW);                     // Si estaba sonando, lo apaga al instante
+    } else if (mensajePC.startsWith("24:")) {        // Código 24 desde PC: permitir que el buzzer suene en alarmas
+      buzzerSilenciado = false;                      // NO enciende el buzzer, solo lo habilita para futuras alarmas
+    } else {                                         // Cualquier otra orden (ej. 3:, 4:, 9:, 10:, 21:, 22:) va dirigida al satélite
       mySerial.println(mensajePC);                   // Transmite la orden hacia el satélite por SoftwareSerial
       Serial.println("Se ha enviado la orden");      // Confirma por el puerto serie del PC que la orden ha sido enviada
     }
