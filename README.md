@@ -73,6 +73,5 @@ El uso de la IA se ha estructurado en los siguientes puntos clave:
 En conclusión, la Inteligencia Artificial ha actuado como una herramienta de ayuda cuando encontrábamos errores de código y nos ha permitido entender en profundidad el funcionamiento de este.
 
 ENLACE DE VÍDEO
-
-https://drive.google.com/file/d/1r2adVy0BiRx99aaZlb71Iw8WuPToFGq7/view?usp=drive_link
+https://drive.google.com/file/d/1jICBSZPTohpPwfmHEGzhlUvit_X-OGtW/view?usp=drive_link
 
