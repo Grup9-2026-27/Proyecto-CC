@@ -1,123 +1,138 @@
-import math                                                       # Para convertir grados a radianes en la gráfica polar
-import numpy as np                                                # MAP: Para generar la esfera 3D
-import matplotlib.image as mpimg                                  # MAP: Para cargar la textura mapa.jpg
-import serial                                                     # Comunicación con el Arduino por el puerto serie.
-import struct                                                     # Permite desempaquetar los bytes binarios (3 float) de la órbita
-import threading                                                  # Permite leer datos en segundo plano sin congelar la ventana.
-import time                                                       # Para medir el tiempo transcurrido y controlar los intervalos.
-import csv                                                        # Para exportar las lecturas de temperatura a CSV
-from queue import Empty, Queue                                    # Cola para compartir las temperaturas entre tareas.
-from tkinter import *                                             # Herramientas para crear la ventana y sus controles.
-from tkinter import Toplevel, ttk, messagebox                     # Ventana de consulta, tabla/desplegable y avisos
-from matplotlib.figure import Figure                              # Figura que contendrá el gráfico.
-from matplotlib.patches import Circle                             # Importa Circle para dibujar la circunferencia de la Tierra y su corte en Z
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg   # Integra Matplotlib con Tkinter.
-import os                                                         # Para comprobar si existe el fichero de registro
-from datetime import datetime                                     # Para obtener la fecha y hora exacta de cada evento
+import math                                                       # Funciones matemáticas (seno, coseno, radianes, raíz cuadrada) para radar y órbita
+import numpy as np                                                # Operaciones con vectores y matrices para construir la esfera terrestre 3D
+import matplotlib.image as mpimg                                  # Carga la imagen mapa.jpg para usarla como textura en 3D y Mapa Mundi
+import serial                                                     # Permite abrir el puerto serie (USB) y hablar con el Arduino
+import struct                                                     # Convierte bytes binarios crudos (3 floats = 12 bytes) en números decimales (X, Y, Z)
+import threading                                                  # Permite ejecutar tareas en segundo plano (leer puerto serie) sin congelar la ventana
+import time                                                       # Sirve para medir tiempos en segundos (intervalos, watchdog, etc.)
+import csv                                                        # Permite guardar los datos de temperatura en un archivo .csv compatible con Excel
+from queue import Empty, Queue                                    # Colas seguras entre hilos: el hilo de lectura mete datos y la ventana los saca
+from tkinter import *                                             # Librería estándar para crear la ventana, botones, etiquetas y cuadros de texto
+from tkinter import Toplevel, ttk, messagebox                     # Elementos extra: ventanas secundarias, tablas filtrables y avisos emergentes
+from matplotlib.figure import Figure                              # Contenedor base para crear gráficos de Matplotlib
+from matplotlib.patches import Circle                             # Permite dibujar círculos (la Tierra y su corte horizontal a una altura Z)
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg   # Conecta y dibuja gráficos de Matplotlib dentro de una ventana de Tkinter
+import os                                                         # Para comprobar si existen ficheros (como mapa.jpg) y construir rutas
+from datetime import datetime                                     # Obtiene la fecha y hora exacta del ordenador para el registro de eventos
 
-# Puerto al que está conectado el Arduino; puede cambiar en cada ordenador.
-device = 'COM6'
-mySerial = serial.Serial(device, baudrate=9600)
-serial_lock = threading.Lock()                                    # Evita escrituras solapadas desde distintos hilos
-ack_pendientes = {}                                               # Guarda {codi: threading.Event()} per esperar ACK del satèl·lit
-ack_lock = threading.Lock()                                       # Protegeix l'accés concurrent a ack_pendientes
-ultimo_paquete_t = None                                           # WATCHDOG: hora de l'última trama vàlida rebuda
+# --- CONFIGURACIÓN DE COMUNICACIÓN SERIE Y SINCRONIZACIÓN ---
+device = 'COM6'                                                   # Puerto USB donde está conectado el Arduino de tierra (cambia según PC/sistema)
+mySerial = serial.Serial(device, baudrate=9600)                   # Abre la conexión serie a 9600 baudios (debe coincidir con el Arduino)
+serial_lock = threading.Lock()                                    # Candado que impide que dos hilos escriban a la vez en el puerto serie
+ack_pendientes = {}                                               # Diccionario {codigo_orden: Evento} para esperar la respuesta ACK del satélite
+ack_lock = threading.Lock()                                       # Candado para evitar conflictos al leer/modificar ack_pendientes
+ultimo_paquete_t = None                                           # Guarda la hora exacta de la última trama válida (sirve para el watchdog)
 
-temperaturas = []
-medias = []
-eje_x = []
+# --- HISTORIALES DE DATOS Y COLAS DE COMUNICACIÓN ENTRE HILOS ---
+# Nota: En Tkinter, un hilo secundario NO debe tocar directamente la ventana.
+# Por eso, el hilo recepcion() guarda los datos en estas colas (Queue) y la
+# función principal actualizar_grafica() los lee de forma segura.
+temperaturas = []                                                 # Lista con todas las temperaturas ya dibujadas en la gráfica
+medias = []                                                       # Lista con todas las medias móviles ya dibujadas en la gráfica
+eje_x = []                                                        # Números secuenciales (0, 1, 2...) para el eje horizontal de la gráfica
 
-temperaturas_pendientes = Queue()
-alarmas_pendientes = Queue()
-radar_pendientes = Queue()   # Cola para pasar (ángulo, distancia) desde recepcion() a la gráfica
-orbita_pendientes = Queue()  # Cola segura entre hilos para pasar las coordenadas (x, y, z) desde recepcion() a la interfaz
+temperaturas_pendientes = Queue()                                 # Cola de tuplas (x, temperatura, media) esperando a ser dibujadas
+alarmas_pendientes = Queue()                                      # Cola de textos de alarma esperando a mostrarse en una ventana emergente
+radar_pendientes = Queue()                                        # Cola de tuplas (ángulo, distancia) enviadas por el sensor ultrasónico
+orbita_pendientes = Queue()                                       # Cola de tuplas (x, y, z) con la posición orbital del satélite
 
-alarma_sensor_activa = False
-alarma_com_activa = False
-alarma_dist_activa = False
+# --- BANDERAS DE ESTADO DE ALARMAS ---
+# Evitan que salga el mismo aviso emergente decenas de veces mientras dure el fallo.
+alarma_sensor_activa = False                                      # True cuando el sensor DHT11 (temperatura/humedad) está fallando
+alarma_com_activa = False                                         # True cuando se ha perdido la comunicación con el satélite
+alarma_dist_activa = False                                        # True cuando el sensor ultrasónico HC-SR04 está fallando
 
-# Variables del quadret de resum en temps real
-temp_actual_val = None
-hum_actual_val = None
-dist_actual_val = None
-ang_actual_val = None
+# --- VARIABLES DEL RESUMEN NUMÉRICO SUPERIOR (KPIs) ---
+temp_actual_val = None                                            # Última temperatura recibida (°C), o None si aún no ha llegado ninguna
+hum_actual_val = None                                             # Última humedad relativa recibida (%)
+dist_actual_val = None                                            # Última distancia medida por el radar (cm)
+ang_actual_val = None                                             # Último ángulo en el que estaba el servomotor (°)
 
-figure_temp = None
-canvas = None
-ax = None
-ax_media = None
-plot_line = None
-plot_line_media = None
-linea_limite = None
-linea_limite_media = None
+# --- REFERENCIAS A LOS OBJETOS DE LA GRÁFICA DE TEMPERATURA ---
+figure_temp = None                                                # Figura completa que agrupa las dos subgráficas de temperatura
+canvas = None                                                     # Lienzo que incrusta figure_temp dentro de Tkinter
+ax = None                                                         # Eje superior: temperatura instantánea
+ax_media = None                                                   # Eje inferior: media móvil de las últimas 10 lecturas
+plot_line = None                                                  # Objeto línea roja (temperatura instantánea)
+plot_line_media = None                                            # Objeto línea azul (media móvil)
+linea_limite = None                                               # Línea horizontal discontinua del límite en la gráfica superior
+linea_limite_media = None                                         # Línea horizontal discontinua del límite en la gráfica inferior
 
-# Variables globales para la gráfica polar del radar
-canvas_radar = None         # Lienzo de Matplotlib para el radar
-ax_radar = None             # Eje polar del radar
-radar_linea_haz = None      # Línea verde del ángulo actual del servo
-radar_punto_haz = None      # Punto verde/rojo en la punta del haz
-radar_linea_rastro = None   # Línea amarilla con los últimos 3 segmentos detectados
-radar_lecturas = []         # Lista con las últimas 4 recepciones (3 líneas amarillas)
+# --- REFERENCIAS A LOS OBJETOS DE LA GRÁFICA POLAR DEL RADAR ---
+canvas_radar = None                                               # Lienzo que incrusta el radar en Tkinter
+ax_radar = None                                                   # Eje polar (semicírculo de 0° a 180°)
+radar_linea_haz = None                                            # Línea verde que apunta al ángulo actual del servomotor
+radar_punto_haz = None                                            # Punto en la punta del haz (verde si está lejos, rojo si < 10 cm)
+radar_linea_rastro = None                                         # Línea amarilla que une las últimas detecciones del barrido
+radar_lecturas = []                                               # Historial con las últimas 4 lecturas válidas (generan 3 segmentos)
 
-# Variables globales para la gráfica de la órbita ecuatorial
-R_EARTH = 6371000           # Radio de la Tierra en metros (6.371 km) usado para dibujar el planeta
-MU_EARTH = 3.986004418e14   # Constant gravitacional estàndard de la Terra (m³/s²)
-canvas_orbita = None        # Lienzo de Matplotlib que incrusta la gráfica de órbita en Tkinter
-ax_orbita = None            # Ejes cartesianos (X, Y) donde se representa la trayectoria orbital
-orbit_plot = None           # Objeto de línea azul con puntos que traza el recorrido del satélite
-orbit_pred_plot = None      # Línia discontínua cian amb la projecció futura (+15 min)
-last_point_plot = None      # Marcador circular rojo que señala la última posición recibida del satélite
-earth_slice = None          # Circunferencia naranja discontinua que muestra el corte de la Tierra a la altura Z actual
-x_vals_orbita = []          # Historial de coordenadas X (en metros) recibidas del satélite
-y_vals_orbita = []          # Historial de coordenadas Y (en metros) recibidas del satélite
-puntos_orbita = []          # Historial completo (x, y, z) para las vistas 3D y Mapa Mundi
+# --- CONSTANTES FÍSICAS Y OBJETOS DE LA SIMULACIÓN ORBITAL ---
+R_EARTH = 6371000                                                 # Radio medio de la Tierra en metros (6.371 km)
+MU_EARTH = 3.986004418e14                                         # Constante gravitacional estándar terrestre G*M (m³/s²)
+canvas_orbita = None                                              # Lienzo de la vista orbital "Polo Norte"
+ax_orbita = None                                                  # Ejes cartesianos (X, Y) donde se dibuja el planeta desde arriba
+orbit_plot = None                                                 # Línea azul con las últimas 4 posiciones del satélite
+orbit_pred_plot = None                                            # Línea discontinua cian que predice el camino de los próximos 15 min
+last_point_plot = None                                            # Punto rojo que marca la posición más reciente del satélite
+earth_slice = None                                                # Círculo naranja discontinuo que muestra el corte de la Tierra a altura Z
+x_vals_orbita = []                                                # Últimas 4 coordenadas X recibidas (en metros) para la vista Polo Norte
+y_vals_orbita = []                                                # Últimas 4 coordenadas Y recibidas (en metros) para la vista Polo Norte
+puntos_orbita = []                                                # Historial completo de tuplas (x, y, z) usado por las vistas 3D y Mapa
 
-recepcion_iniciada = False
-actualizacion_programada = False
-orbita_pausada = False      # Controla pausa/reanudación de la gráfica de órbita
-ventilador_encendido = False  # Controla el estado del botón único del ventilador
-buzzer_silenciado = False     # Controla si el buzzer está silenciado para futuras alarmas
-grafica_actual = None       # Guarda qué gráfica está visible actualmente ("TEMP", "RADAR" o "ORBITA")
+# --- BANDERAS DE CONTROL DE FLUJO ---
+recepcion_iniciada = False                                        # Asegura que el hilo de lectura serie se arranque una sola vez
+actualizacion_programada = False                                  # Asegura que el bucle de refresco gráfico se programe una sola vez
+orbita_pausada = False                                            # True si el usuario ha pulsado "Pausar" en la sección de órbita
+ventilador_encendido = False                                      # Guarda el estado visual actual del botón del ventilador (ON/OFF)
+buzzer_silenciado = False                                         # Guarda si el usuario ha silenciado globalmente el zumbador
+grafica_actual = None                                             # Indica qué gráfica está visible ahora mismo ("TEMP", "RADAR" u "ORBITA")
 
-INTERVALO = 3                    # Intervalo en segundos para mostrar Temp/Hum en la gráfica
-INTERVALO_RADAR = 1.0            # Intervalo en segundos para mostrar Distancia en la gráfica del radar
-ultimo_plot_temp = 0.0           # Marca de tiempo del último dato dibujado en la gráfica de Temp
-ultimo_plot_radar = 0.0          # Marca de tiempo del último dato dibujado en la gráfica de Radar
-pausa_en_grafica = False         # True cuando el usuario pulsa Pausar, para insertar un hueco NaN al reanudar
+# --- INTERVALOS DE REFRESCO VISUAL Y VARIABLES DE CÁLCULO ---
+INTERVALO = 3                                                     # Cada cuántos segundos se dibuja un nuevo punto en la gráfica de Temp/Hum
+INTERVALO_RADAR = 1.0                                             # Cada cuántos segundos se actualiza la gráfica del radar
+ultimo_plot_temp = 0.0                                            # Timestamp de la última vez que se añadió un punto a Temperatura
+ultimo_plot_radar = 0.0                                           # Timestamp de la última vez que se actualizó el radar
+pausa_en_grafica = False                                          # Si es True, al volver a recibir datos se inserta un hueco (NaN)
 
-t_inicio = None
-t_ultimo = None             # Guarda el instante de la última lectura recibida
-x_ultimo = 0.0              # Guarda la última posición X calculada
+t_inicio = None                                                   # Timestamp de la primera lectura de temperatura recibida
+t_ultimo = None                                                   # Timestamp de la lectura anterior
+x_ultimo = 0.0                                                    # Última posición temporal relativa en el eje X
 
-ultimas_10 = []
-limite_temp = 30.0
-consecutivas_sup = 0
+ultimas_10 = []                                                   # Ventana circular con las últimas 10 temperaturas (para media en tierra)
+limite_temp = 30.0                                                # Temperatura límite por defecto para activar la alarma (°C)
+consecutivas_sup = 0                                              # Cuenta cuántas medias seguidas superan el límite (alarma a las 3)
 
-# --- PALETA DE COLORES Y ESTILOS VISUALES ---
-BG_MAIN = "#0F172A"         # Fondo principal de la ventana (azul noche muy oscuro)
-BG_CARD = "#1E293B"         # Fondo de los paneles/tarjetas (gris pizarra oscuro)
-BG_INPUT = "#334155"        # Fondo de las cajas de entrada de texto
-FG_TEXT = "#F8FAFC"         # Color de texto principal (blanco hueso)
-FG_MUTED = "#94A3B8"        # Color de texto secundario y subtítulos
-BORDER_COLOR = "#334155"    # Color sutil para los bordes de las tarjetas
+# --- PALETA DE COLORES Y FUENTES DE LA INTERFAZ (TEMA OSCURO) ---
+BG_MAIN = "#0F172A"                                               # Fondo principal de la ventana (azul noche muy oscuro)
+BG_CARD = "#1E293B"                                               # Fondo de las tarjetas o paneles agrupados (gris pizarra)
+BG_INPUT = "#334155"                                              # Fondo de las cajas donde el usuario escribe texto o números
+FG_TEXT = "#F8FAFC"                                               # Color principal de los textos (blanco hueso)
+FG_MUTED = "#94A3B8"                                              # Color secundario para subtítulos y etiquetas menos destacadas
+BORDER_COLOR = "#334155"                                          # Color de los bordes finos que separan cada panel
 
-# Colores semánticos para los botones de acción
-BTN_SUCCESS = "#10B981"     # Verde esmeralda para iniciar/activar
-BTN_DANGER = "#EF4444"      # Rojo coral para pausar/detener
-BTN_WARNING = "#F59E0B"     # Ámbar para reanudar
-BTN_PRIMARY = "#3B82F6"     # Azul brillante para guardar configuración principal
-BTN_SECONDARY = "#475569"   # Gris azulado para botones secundarios de aplicar
+BTN_SUCCESS = "#10B981"                                           # Verde esmeralda para botones de inicio / activación
+BTN_DANGER = "#EF4444"                                            # Rojo coral para botones de pausa / parada / alarma
+BTN_WARNING = "#F59E0B"                                           # Ámbar para botones de reanudar o limpiar
+BTN_PRIMARY = "#3B82F6"                                           # Azul brillante para acciones principales (guardar, cambiar vista)
+BTN_SECONDARY = "#475569"                                         # Gris azulado para botones secundarios
 
-# Definición de fuentes tipográficas modernas
-FONT_BODY = ("Segoe UI", 8)
-FONT_BTN = ("Segoe UI", 8, "bold")
+FONT_BODY = ("Segoe UI", 8)                                       # Fuente estándar para textos y campos
+FONT_BTN = ("Segoe UI", 8, "bold")                                # Fuente en negrita para botones
 
-ARCHIVO_EVENTOS = "registro_eventos.txt"            # Nombre del fichero donde se guardan los eventos
-TIPOS_EVENTO = ["COMANDO", "ALARMA", "OBSERVACION"] # Los tres tipos de eventos permitidos
+# --- CONFIGURACIÓN DEL REGISTRO DE EVENTOS ---
+ARCHIVO_EVENTOS = "registro_eventos.txt"                          # Nombre del fichero donde se guarda el historial de la sesión
+TIPOS_EVENTO = ["COMANDO", "ALARMA", "OBSERVACION"]               # Únicas categorías aceptadas al guardar un evento
 
 
 def actualizar_indicador_ack(estado, codigo=None):
-    """Actualitza el cercle visual de confirmació (taronja = esperant, verd = confirmat, vermell = sense resposta)."""
+    """
+    Cambia el color y el texto del punto indicador 'ENLLAÇ ORDRE (ACK)' en la
+    barra superior para que el usuario vea si el satélite ha confirmado la orden:
+      - 'esperando'  -> punto naranja
+      - 'confirmado' -> punto verde
+      - 'error'      -> punto rojo (agotados los reintentos sin respuesta)
+    Usa window.after(0, ...) para modificar la interfaz de forma segura desde hilos.
+    """
     if 'lbl_ack_dot' not in globals():
         return
     if estado == "esperando":
@@ -138,100 +153,124 @@ def actualizar_indicador_ack(estado, codigo=None):
 
 
 def enviar_orden_fiable(orden, max_reintentos=4, timeout=1.2):
-    """Envia l'ordre i reintenta automàticament fins a rebre ACK:<codi> del satèl·lit."""
-    codigo = orden.split(":", 1)[0].strip()
+    """
+    Envía una orden al satélite (ej: '3:' para pausar) en un hilo separado y
+    espera a recibir 'ACK:3'. Si en 1.2 segundos no llega respuesta, la vuelve
+    a enviar automáticamente hasta un máximo de 4 intentos.
+    """
+    codigo = orden.split(":", 1)[0].strip()                       # Extrae solo el número de la orden (ej: "17:90" -> "17")
 
     def _enviar():
-        evento = threading.Event()
+        evento = threading.Event()                                # Semáforo que se activará cuando recepcion() reciba el ACK
         with ack_lock:
-            ack_pendientes[codigo] = evento
+            ack_pendientes[codigo] = evento                       # Registra que estamos esperando respuesta para este código
 
         actualizar_indicador_ack("esperando", codigo)
 
         for _ in range(max_reintentos):
             with serial_lock:
-                mySerial.write(f"{orden}\n".encode('utf-8'))
+                mySerial.write(f"{orden}\n".encode('utf-8'))      # Escribe la orden terminada en salto de línea '\n'
 
-            if evento.wait(timeout=timeout):
-                actualizar_indicador_ack("confirmado", codigo)
+            if evento.wait(timeout=timeout):                      # Espera hasta 'timeout' s a que se active el evento
+                actualizar_indicador_ack("confirmado", codigo)    # El satélite respondió correctamente
                 with ack_lock:
                     if ack_pendientes.get(codigo) is evento:
-                        del ack_pendientes[codigo]
-                return
+                        del ack_pendientes[codigo]                # Limpia el registro del diccionario
+                return                                            # Sale de la función con éxito
 
-        # Si després de tots els intents no ha arribat ACK
+        # Si se agotan todos los intentos sin recibir ACK, avisa y lo anota en el registro
         actualizar_indicador_ack("error", codigo)
         registrar_evento("ALARMA", f"Sense confirmació (ACK) per a l'ordre {orden}")
         with ack_lock:
             if ack_pendientes.get(codigo) is evento:
                 del ack_pendientes[codigo]
 
-    threading.Thread(target=_enviar, daemon=True).start()
+    threading.Thread(target=_enviar, daemon=True).start()         # Arranca el proceso en segundo plano
 
 
-def registrar_evento(tipo, descripcion):                                     # Guarda cualquier evento en el fichero de texto
-    if tipo not in TIPOS_EVENTO:                                             # Valida que el tipo sea correcto
-        tipo = "OBSERVACION"                                                 # Valor por defecto
-    fecha_hora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")                # Fecha y hora actual
-    descripcion_limpia = descripcion.replace("\n", " ").replace("|", "-")    # Evita romper el formato
-    linea = f"{fecha_hora} | {tipo} | {descripcion_limpia}\n"                # Formato de cada línea
+def registrar_evento(tipo, descripcion):
+    """
+    Añade una nueva línea al final del archivo registro_eventos.txt con el formato:
+    AAAA-MM-DD HH:MM:SS | TIPO | Descripción
+    """
+    if tipo not in TIPOS_EVENTO:                                  # Si se pasa un tipo no válido, lo clasifica como OBSERVACION
+        tipo = "OBSERVACION"
+    fecha_hora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")     # Genera la marca de tiempo actual
+    # Sustituye saltos de línea y barras verticales para no corromper el formato de columnas
+    descripcion_limpia = descripcion.replace("\n", " ").replace("|", "-")
+    linea = f"{fecha_hora} | {tipo} | {descripcion_limpia}\n"
     try:
-        with open(ARCHIVO_EVENTOS, "a", encoding="utf-8") as f:              # Abre en modo añadir sin borrar lo anterior
-            f.write(linea)                                                   # Escribe el evento
+        with open(ARCHIVO_EVENTOS, "a", encoding="utf-8") as f:   # Modo "a" (append): añade sin borrar lo anterior
+            f.write(linea)
     except Exception as e:
-        print(f"Error al guardar evento: {e}")                               # Muestra error si falla la escritura
+        print(f"Error al guardar evento: {e}")
 
 
-def cargar_eventos():                                                        # Lee todos los eventos del fichero
-    eventos = []                                                             # Lista de tuplas (fecha_hora, tipo, descripcion)
-    if not os.path.exists(ARCHIVO_EVENTOS):                                  # Si el archivo no existe aún, devuelve lista vacía
+def cargar_eventos():
+    """
+    Lee todo el contenido de registro_eventos.txt y devuelve una lista de tuplas
+    [(fecha_hora, tipo, descripcion), ...] para poder mostrarla y filtrarla en la tabla.
+    """
+    eventos = []
+    if not os.path.exists(ARCHIVO_EVENTOS):                       # Si es la primera vez que se ejecuta y el archivo no existe
         return eventos
-    with open(ARCHIVO_EVENTOS, "r", encoding="utf-8") as f:                  # Abre en modo lectura
+    with open(ARCHIVO_EVENTOS, "r", encoding="utf-8") as f:
         for linea in f:
-            partes = linea.strip().split(" | ", 2)                           # Separa fecha/hora, tipo y descripción
+            partes = linea.strip().split(" | ", 2)                # Divide la línea en máximo 3 trozos usando " | "
             if len(partes) == 3:
                 eventos.append((partes[0], partes[1], partes[2]))
     return eventos
 
 
-# Convierte la carga hexadecimal binaria de la órbita a tupla normal (x, y, z) en float
 def decodificar_orbita_binaria(hex_str):
-    raw_bytes = bytes.fromhex(hex_str.strip())
+    """
+    El satélite envía las coordenadas orbitales (X, Y, Z) como 3 números float
+    empaquetados en binario (12 bytes) y convertidos a texto hexadecimal para
+    ahorrar ancho de banda. Esta función revierte ese proceso y devuelve (x, y, z).
+    """
+    raw_bytes = bytes.fromhex(hex_str.strip())                    # Convierte el texto hexadecimal (24 chars) en 12 bytes reales
     if len(raw_bytes) != 12:
         raise ValueError(f"Se esperaban 12 bytes para (X, Y, Z) y llegaron {len(raw_bytes)}")
-    x_orb, y_orb, z_orb = struct.unpack('<3f', raw_bytes)
+    x_orb, y_orb, z_orb = struct.unpack('<3f', raw_bytes)         # '<3f' = 3 floats en orden little-endian (como Arduino)
     return float(x_orb), float(y_orb), float(z_orb)
 
 
-# Función que calcula y crea el círculo naranja discontinuo del corte terrestre a una altura Z dada
 def dibujar_corte_tierra(z):
-    slice_radius = (R_EARTH**2 - z**2)**0.5 if abs(z) <= R_EARTH else 0                                         # Calcula el radio de la sección transversal (0 si |Z| > R_EARTH)
-    return Circle((0, 0), slice_radius, color='orange', fill=False, linestyle='--', label='Corte Tierra en Z')  # Devuelve el parche circular listo para añadir al gráfico
+    """
+    En la vista cenital (Polo Norte), calcula qué tamaño tiene la sección circular
+    de la Tierra a la altura Z actual del satélite usando Pitágoras (r² + z² = R²).
+    """
+    slice_radius = (R_EARTH**2 - z**2)**0.5 if abs(z) <= R_EARTH else 0
+    return Circle((0, 0), slice_radius, color='orange', fill=False, linestyle='--', label='Corte Tierra en Z')
 
 
 def calcular_prediccion_orbita(p1, p2, minutos=15, pasos=40):
-    """Projecta la trajectòria orbital futura a partir dels dos últims punts (x, y, z)."""
+    """
+    Estima por dónde pasará el satélite en los próximos 'minutos' suponiendo una
+    órbita circular a partir de los dos últimos puntos conocidos p1 y p2.
+    """
     r1 = np.array(p1, dtype=float)
     r2 = np.array(p2, dtype=float)
-    r_norm = np.linalg.norm(r2)
-    if r_norm < 1e3:
+    r_norm = np.linalg.norm(r2)                                   # Distancia del satélite al centro de la Tierra (m)
+    if r_norm < 1e3:                                              # Evita divisiones por cero si los datos no son válidos
         return []
 
-    # Vector normal al pla orbital (producte vectorial r1 x r2)
+    # El producto vectorial (r1 x r2) da un vector perpendicular al plano de la órbita
     normal = np.cross(r1, r2)
     n_norm = np.linalg.norm(normal)
-    if n_norm < 1e-6:
+    if n_norm < 1e-6:                                             # Si p1 y p2 son idénticos o colineales, no se puede definir el plano
         return []
     n_hat = normal / n_norm
 
-    # Vectors unitaris del pla orbital a partir de la posició actual
-    u_hat = r2 / r_norm
-    v_hat = np.cross(n_hat, u_hat)
+    # Crea dos ejes unitarios perpendiculares (u_hat, v_hat) dentro del plano orbital
+    u_hat = r2 / r_norm                                           # Apunta hacia la posición actual del satélite
+    v_hat = np.cross(n_hat, u_hat)                                # Apunta en la dirección del movimiento
 
-    # Velocitat angular orbital (rad/s) segons llei de Kepler per a l'altitud actual
+    # Velocidad angular (radianes/segundo) según la Tercera Ley de Kepler
     omega = math.sqrt(MU_EARTH / (r_norm ** 3))
     t_total = minutos * 60.0
 
+    # Genera 'pasos' puntos futuros repartidos uniformemente a lo largo del tiempo
     pred = []
     for i in range(1, pasos + 1):
         ang = omega * (t_total * i / pasos)
@@ -241,10 +280,14 @@ def calcular_prediccion_orbita(p1, p2, minutos=15, pasos=40):
 
 
 def ajustar_eix_y():
+    """
+    Adapta automáticamente el mínimo y máximo del eje vertical (Y) de las gráficas
+    de temperatura para que siempre se vean bien todas las lecturas y la línea de límite.
+    """
     if ax is None or ax_media is None:
         return
 
-    # Combina totes les temperatures, les mitjanes (sense NaN) i el límit d'alarma
+    # Junta todas las temperaturas válidas, las medias válidas (sin NaN) y el límite
     valors_t = [v for v in temperaturas if not math.isnan(v)]
     valors_m = [v for v in medias if not math.isnan(v)]
     tots = valors_t + valors_m + [limite_temp]
@@ -252,11 +295,11 @@ def ajustar_eix_y():
     if not tots:
         return
 
-    marge = 2.0
+    marge = 2.0                                                   # Deja 2 °C de aire arriba y abajo
     y_min = min(tots) - marge
     y_max = max(tots) + marge
 
-    # Evita que l'eix quedi massa pla si tots els valors són idèntics
+    # Si todas las temperaturas son iguales, fuerza un rango mínimo de 4 °C
     if y_max - y_min < 4.0:
         centre = (y_min + y_max) / 2.0
         y_min = centre - 2.0
@@ -267,6 +310,10 @@ def ajustar_eix_y():
 
 
 def refrescar_resumen_kpi():
+    """
+    Actualiza los valores numéricos grandes (Temperatura, Humedad y Distancia/Ángulo)
+    mostrados en la tarjeta horizontal superior de la interfaz.
+    """
     if temp_actual_val is not None:
         lbl_kpi_temp.config(text=f"{temp_actual_val:.1f} °C")
     else:
@@ -284,57 +331,66 @@ def refrescar_resumen_kpi():
 
 
 def recepcion():
+    """
+    HILO EN SEGUNDO PLANO: Escucha continuamente el puerto serie.
+    1) Comprueba el checksum para descartar tramas corruptas por ruido.
+    2) Separa la trama por el carácter ':' e identifica el código de mensaje.
+    3) Guarda los datos en las colas correspondientes o despierta eventos ACK.
+    """
     global mySerial, t_inicio, t_ultimo, x_ultimo, alarma_sensor_activa, alarma_com_activa, alarma_dist_activa, consecutivas_sup, ventilador_encendido
     global temp_actual_val, hum_actual_val, dist_actual_val, ang_actual_val, ultimo_paquete_t
 
     while True:
-        if mySerial.in_waiting > 0:
+        if mySerial.in_waiting > 0:                               # Solo lee si hay bytes disponibles en el búfer USB
             line = mySerial.readline().decode('utf-8', errors='ignore').rstrip()
             print(line)
+
+            # Los mensajes locales de tierra (6 y 8) y las confirmaciones ACK no requieren validar checksum
             if not (line.startswith('6:') or line.startswith('8:') or line.startswith('ACK:')):
-                # CHECKSUM# Comprueba que la trama traiga checksum separado por '*'
-                if '*' not in line:
-                    continue        # Si no lleva '*', ignora el mensaje
+                if '*' not in line:                               # Toda trama del satélite debe traer '*<checksum>' al final
+                    continue
 
                 mensaje_original, cs_recibido_str = line.rsplit('*', 1)
                 try:
                     cs_recibido = int(cs_recibido_str)
                 except ValueError:
-                    continue        # Si el checksum recibido no es un número válido, lo descarta
+                    continue                                      # Descarta si lo que va tras '*' no es un número
 
-                # CHECKSUM# Recalcula la suma de todos los bytes truncada a 1 byte (0-255)
+                # Recalcula la suma de bytes del mensaje módulo 256 y la compara con la recibida
                 cs_calculado = sum(mensaje_original.encode('utf-8')) % 256
                 if cs_calculado != cs_recibido:
                     print(f"ERROR CHECKSUM - Mensaje descartado: {line}")
                     registrar_evento("ALARMA", "Error de checksum recibido del satélite")
-                    continue        # No coincide -> descarta la trama corrupta
+                    continue                                      # Trama corrupta: se ignora por completo
 
-                line = mensaje_original  # Limpia el '*cs' para que el resto del programa funcione igual
-                ultimo_paquete_t = time.time()  # WATCHDOG: actualitza l'últim paquet vàlid rebut
-            trozos = line.split(':')
+                line = mensaje_original                           # Quita el '*checksum' para dejar el mensaje limpio
+                ultimo_paquete_t = time.time()                    # Actualiza el cronómetro del watchdog de enlace
 
-            if len(trozos) >= 3 and trozos[0] == '1':
+            trozos = line.split(':')                              # Separa código y valores (ej: "1:25.4:60" -> ['1', '25.4', '60'])
+
+            if len(trozos) >= 3 and trozos[0] == '1':             # Código 1 -> Lectura de temperatura y humedad
                 alarma_sensor_activa = False
                 temperatura = float(trozos[1])
                 humedad = float(trozos[2])
                 temp_actual_val = temperatura
                 hum_actual_val = humedad
 
-                if len(trozos) >= 4:
+                if len(trozos) >= 4:                              # Si trae 4 campos, la media ya viene calculada por el satélite
                     media = float(trozos[3])
-                else:
+                else:                                             # Si trae 3 campos, la media móvil se calcula aquí en tierra
                     ultimas_10.append(temperatura)
                     if len(ultimas_10) > 10:
-                        ultimas_10.pop(0)
+                        ultimas_10.pop(0)                         # Mantiene exactamente los 10 últimos valores
                     media = sum(ultimas_10) / len(ultimas_10)
 
+                    # Comprueba si se supera el límite durante 3 medias consecutivas
                     if media > limite_temp:
                         consecutivas_sup += 1
                         if consecutivas_sup >= 3:
                             alarmas_pendientes.put(f"3 medias consecutivas superiores al límite ({limite_temp} °C).")
                             with serial_lock:
-                                mySerial.write("2:\n".encode('utf-8'))
-                            enviar_orden_fiable("21:")
+                                mySerial.write("2:\n".encode('utf-8'))  # Ordena a tierra activar el buzzer
+                            enviar_orden_fiable("21:")            # Ordena al satélite encender el ventilador
                             ventilador_encendido = True
                             window.after(0, lambda: VentiladorButton.config(text=" Ventilador: ON", bg=BTN_SUCCESS, fg="#064E3B", activebackground="#34D399"))
                             consecutivas_sup = 0
@@ -349,32 +405,38 @@ def recepcion():
                 else:
                     x_ultimo = x_ultimo + (ahora - t_ultimo) / INTERVALO
                     t_ultimo = ahora
-                x = x_ultimo
-                temperaturas_pendientes.put((x, temperatura, media))
-            elif len(trozos) >= 2 and trozos[0] == 'ACK':
+                temperaturas_pendientes.put((x_ultimo, temperatura, media))
+
+            elif len(trozos) >= 2 and trozos[0] == 'ACK':         # Confirmación ACK:<codigo> de una orden previa
+                # .split('*')[0] elimina el posible sufijo '*checksum' para comparar solo el código numérico
                 codigo_ack = trozos[1].split('*')[0].strip()
                 with ack_lock:
                     evento = ack_pendientes.get(codigo_ack)
                 if evento is not None:
-                    evento.set()
-            elif len(trozos) >= 1 and trozos[0] == '2':
+                    evento.set()                                  # Avisa a enviar_orden_fiable() de que ya puede terminar
+
+            elif len(trozos) >= 1 and trozos[0] == '2':           # Código 2 -> Alarma de sobretemperatura detectada a bordo
                 alarmas_pendientes.put(f"Satélite: 3 medias consecutivas superiores al límite ({limite_temp} °C).")
                 registrar_evento("ALARMA", "Se ha superado el límite de temperatura")
                 ventilador_encendido = True
                 window.after(0, lambda: VentiladorButton.config(text=" Ventilador: ON", bg=BTN_SUCCESS, fg="#064E3B", activebackground="#34D399"))
-            elif len(trozos) >= 1 and trozos[0] == '3':
+
+            elif len(trozos) >= 1 and trozos[0] == '3':           # Código 3 -> Fallo confirmado del sensor DHT11
                 if not alarma_sensor_activa:
                     alarma_sensor_activa = True
                     alarmas_pendientes.put("Fallo en el sensor de temperatura y humedad (DHT11).")
                     registrar_evento("ALARMA", "Fallo en la lectura de sensores del satélite")
-            elif len(trozos) >= 1 and trozos[0] == '6':
+
+            elif len(trozos) >= 1 and trozos[0] == '6':           # Código 6 -> Pérdida de comunicación con el satélite
                 if not alarma_com_activa:
                     alarma_com_activa = True
                     alarmas_pendientes.put("Se ha perdido la comunicación con el satélite.")
                     registrar_evento("ALARMA", "Pérdida de comunicación con el satélite (sin datos)")
-            elif len(trozos) >= 1 and trozos[0] == '8':
+
+            elif len(trozos) >= 1 and trozos[0] == '8':           # Código 8 -> Comunicación restablecida
                 alarma_com_activa = False
-            elif len(trozos) >= 3 and trozos[0] == '11':
+
+            elif len(trozos) >= 3 and trozos[0] == '11':          # Código 11 -> Ángulo y distancia del radar ultrasónico
                 angulo = float(trozos[1])
                 distancia = float(trozos[2])
                 ang_actual_val = angulo
@@ -382,18 +444,21 @@ def recepcion():
                 if distancia > 0:
                     alarma_dist_activa = False
                 radar_pendientes.put((angulo, distancia))
-            elif len(trozos) >= 1 and trozos[0] == '13':
+
+            elif len(trozos) >= 1 and trozos[0] == '13':          # Código 13 -> Fallo confirmado del sensor ultrasónico
                 if not alarma_dist_activa:
                     alarma_dist_activa = True
                     alarmas_pendientes.put("Fallo en el sensor de distancia (HC-SR04).")
                     registrar_evento("ALARMA", "Alarma de sensor de distancia en el satélite")
-            elif len(trozos) >= 2 and trozos[0] == '18B':  # Recibe la trama binaria en hex y la convierte de nuevo a (X, Y, Z) normales
+
+            elif len(trozos) >= 2 and trozos[0] == '18B':         # Código 18B -> Posición orbital en binario hexadecimal
                 try:
                     x_orb, y_orb, z_orb = decodificar_orbita_binaria(trozos[1])
                     orbita_pendientes.put((x_orb, y_orb, z_orb))
                 except ValueError as e:
                     print(f"Error al decodificar órbita binaria: {e}")
-            elif len(trozos) >= 4 and trozos[0] == '18':   # Mantiene compatibilidad si llega en formato decimal "18:X:Y:Z"
+
+            elif len(trozos) >= 4 and trozos[0] == '18':          # Código 18 -> Compatibilidad con formato decimal "18:X:Y:Z"
                 x_orb = float(trozos[1])
                 y_orb = float(trozos[2])
                 z_orb = float(trozos[3])
@@ -401,16 +466,21 @@ def recepcion():
                     puntos_orbita.append((x_orb, y_orb, z_orb))
                 orbita_pendientes.put((x_orb, y_orb, z_orb))
         else:
-            time.sleep(0.01)
+            time.sleep(0.01)                                      # Pausa de 10 ms para evitar que el hilo consuma el 100% de CPU
 
 
 def actualizar_grafica():
+    """
+    Bucle principal de refresco visual (se ejecuta cada 100 ms dentro del hilo de Tkinter).
+    Actualiza el watchdog, los LEDs virtuales de sensores, las etiquetas KPI y extrae
+    los datos nuevos de las colas para redibujar las tres gráficas.
+    """
     global earth_slice, ultimo_plot_temp, ultimo_plot_radar, pausa_en_grafica
 
     ahora = time.time()
     refrescar_resumen_kpi()
 
-    # WATCHDOG visual de l'estat de la comunicació
+    # 1. Watchdog visual: muestra hace cuántos segundos llegó el último paquete válido
     if 'lbl_watchdog' in globals():
         if ultimo_paquete_t is None:
             lbl_watchdog.config(text="● ESPERANT ENLLAÇ...", fg=FG_MUTED)
@@ -423,7 +493,7 @@ def actualizar_grafica():
             else:
                 lbl_watchdog.config(text="● ENLLAÇ PERDUT", fg="#EF4444")
 
-    # Actualització dels LEDs virtuals dels sensors (DHT11 / HC-SR04)
+    # 2. LEDs virtuales de estado de los sensores (blanco=esperando, verde=OK, rojo=error)
     if 'lbl_led_dht' in globals():
         if alarma_sensor_activa:
             lbl_led_dht.config(text="🔴 DHT11 (Temp/Hum): Error", fg="#EF4444")
@@ -439,7 +509,7 @@ def actualizar_grafica():
         else:
             lbl_led_hcsr.config(text="⚪ HC-SR04 (Radar): Esperant", fg=FG_MUTED)
 
-    # Actualización de la gráfica de temperatura (hueco solo al pausar, usando el último dato disponible)
+    # 3. Gráfica de temperatura: vacía la cola y se queda con la lectura más reciente
     ultima_lectura_temp = None
     while True:
         try:
@@ -451,14 +521,13 @@ def actualizar_grafica():
         ultimo_plot_temp = ahora
         _, temperatura, media = ultima_lectura_temp
 
-        # Inserta un hueco (NaN) únicamente si el usuario pausó la telemetría
+        # Si el usuario había pausado la telemetría, mete un valor NaN para cortar visualmente la línea
         if pausa_en_grafica and len(eje_x) > 0:
             eje_x.append(len(eje_x))
             temperaturas.append(float('nan'))
             medias.append(float('nan'))
             pausa_en_grafica = False
 
-        # Eje X secuencial sin saltos falsos por cambio de intervalo
         nuevo_x = len(eje_x)
         eje_x.append(nuevo_x)
         temperaturas.append(temperatura)
@@ -467,9 +536,9 @@ def actualizar_grafica():
         plot_line.set_data(eje_x, temperaturas)
         plot_line_media.set_data(eje_x, medias)
 
-        ajustar_eix_y()  # S'adapta automàticament si les dades o el límit pugen o baixen
+        ajustar_eix_y()
 
-        # Autoajuste del eje X si supera las 100 lecturas
+        # Si el número de lecturas alcanza el borde derecho, amplía el eje X en 20 puntos más
         if nuevo_x >= ax.get_xlim()[1]:
             ax.set_xlim(0, nuevo_x + 20)
             ax_media.set_xlim(0, nuevo_x + 20)
@@ -481,7 +550,7 @@ def actualizar_grafica():
         if canvas is not None:
             canvas.draw_idle()
 
-    # Actualización de la gráfica polar del radar (respetando INTERVALO_RADAR)
+    # 4. Gráfica polar del radar: actualiza según INTERVALO_RADAR
     ultimo_dato_radar = None
     while True:
         try:
@@ -492,14 +561,14 @@ def actualizar_grafica():
     if ultimo_dato_radar is not None and (ahora - ultimo_plot_radar >= INTERVALO_RADAR):
         ultimo_plot_radar = ahora
         angulo, distancia = ultimo_dato_radar
-        theta = math.radians(angulo)
+        theta = math.radians(angulo)                              # Matplotlib polar trabaja en radianes
 
         if distancia > 0:
             radar_lecturas.append((theta, distancia))
             if len(radar_lecturas) > 4:
-                radar_lecturas.pop(0)
+                radar_lecturas.pop(0)                             # Mantiene solo las últimas 4 lecturas
 
-            # AUTO-ESCALA del radar (mínim 50 cm, s'amplia si arriba una distància més gran)
+            # Auto-escala: mínimo 50 cm y se amplía en múltiplos de 10 cm si detecta algo más lejano
             max_dist = max([d for _, d in radar_lecturas] + [50])
             limite_radar = math.ceil(max_dist / 10.0) * 10
             ax_radar.set_ylim(0, limite_radar)
@@ -508,7 +577,7 @@ def actualizar_grafica():
             radar_linea_haz.set_data([theta, theta], [0, distancia])
             radar_punto_haz.set_data([theta], [distancia])
 
-            # DETECCIÓ DE PROXIMITAT: vermell i més gran si està a menys de 10 cm
+            # Alerta de proximidad: punto rojo y más grande si el objeto está a menos de 10 cm
             if distancia < 10:
                 radar_punto_haz.set_color('#EF4444')
                 radar_punto_haz.set_markersize(10)
@@ -516,6 +585,7 @@ def actualizar_grafica():
                 radar_punto_haz.set_color('#10B981')
                 radar_punto_haz.set_markersize(6)
         else:
+            # Si no hay eco (distancia = 0), borra el rastro y estira el haz hasta el borde
             radar_lecturas.clear()
             limite_actual = ax_radar.get_ylim()[1]
             radar_linea_haz.set_data([theta, theta], [0, limite_actual])
@@ -533,7 +603,7 @@ def actualizar_grafica():
         if canvas_radar is not None:
             canvas_radar.draw_idle()
 
-    # Actualización de la gráfica de órbita ecuatorial
+    # 5. Gráfica de órbita ecuatorial (Vista Polo Norte)
     hubo_orbita = False
     while True:
         try:
@@ -547,18 +617,20 @@ def actualizar_grafica():
         hubo_orbita = True
         x_vals_orbita.append(x_orb)
         y_vals_orbita.append(y_orb)
-        if len(x_vals_orbita) > 4:                    # Mantiene solo las últimas 4 recepciones en Polo Norte
-            x_vals_orbita.pop(0)                      # Borra la más antigua en X
-            y_vals_orbita.pop(0)                      # Borra la más antigua en Y
+        if len(x_vals_orbita) > 4:                                # Conserva solo los 4 últimos puntos
+            x_vals_orbita.pop(0)
+            y_vals_orbita.pop(0)
 
         orbit_plot.set_data(x_vals_orbita, y_vals_orbita)
         last_point_plot.set_offsets([[x_vals_orbita[-1], y_vals_orbita[-1]]])
 
+        # Redibuja el círculo naranja que representa el corte terrestre en la altura Z actual
         if earth_slice is not None:
             earth_slice.remove()
         earth_slice = dibujar_corte_tierra(z_orb)
         ax_orbita.add_artist(earth_slice)
 
+        # Amplía los límites de los ejes si el satélite se aleja más que la vista actual
         xlim = ax_orbita.get_xlim()
         ylim = ax_orbita.get_ylim()
         if abs(x_orb) > max(abs(xlim[0]), abs(xlim[1])) or abs(y_orb) > max(abs(ylim[0]), abs(ylim[1])):
@@ -570,10 +642,15 @@ def actualizar_grafica():
     if hubo_orbita and canvas_orbita is not None:
         canvas_orbita.draw_idle()
 
-    window.after(100, actualizar_grafica)
+    window.after(100, actualizar_grafica)                         # Se vuelve a programar para dentro de 100 ms
 
 
 def revisar_alarmas():
+    """
+    Comprueba cada 200 ms si hay algún mensaje de alarma en la cola. Si lo hay,
+    muestra una ventana emergente bloqueante; cuando el usuario pulsa Aceptar,
+    envía el código '7:' al Arduino de tierra para apagar el zumbador.
+    """
     try:
         texto = alarmas_pendientes.get_nowait()
     except Empty:
@@ -585,16 +662,20 @@ def revisar_alarmas():
     window.after(200, revisar_alarmas)
 
 
-# Inicializa los lienzos de gráficas y arranca el hilo de recepción si aún no está en marcha
 def inicializar_graficas_y_recepcion():
+    """
+    Crea los lienzos de Matplotlib la primera vez que el usuario pulsa 'Iniciar'
+    en cualquiera de las tres secciones, y arranca el hilo de lectura serie.
+    """
     global figure_temp, canvas, ax, ax_media, plot_line, plot_line_media, linea_limite, linea_limite_media, recepcion_iniciada, actualizacion_programada
     global canvas_radar, ax_radar, radar_linea_haz, radar_punto_haz, radar_linea_rastro
     global canvas_orbita, ax_orbita, orbit_plot, orbit_pred_plot, last_point_plot, earth_slice
 
+    # Inicialización de la figura de Temperatura y Media Móvil
     if canvas is None:
         figure_temp = Figure(figsize=(6.5, 5.5), dpi=100, facecolor=BG_CARD)
-        ax = figure_temp.add_subplot(211)
-        ax_media = figure_temp.add_subplot(212)
+        ax = figure_temp.add_subplot(211)                         # 2 filas, 1 columna, posición 1 (arriba)
+        ax_media = figure_temp.add_subplot(212)                   # 2 filas, 1 columna, posición 2 (abajo)
         figure_temp.tight_layout(pad=2.5)
 
         for axis in (ax, ax_media):
@@ -631,12 +712,13 @@ def inicializar_graficas_y_recepcion():
         canvas_graph.config(bg=BG_CARD, highlightthickness=0)
         canvas_graph.grid(row=0, column=0, padx=10, pady=10, sticky=N + S + E + W)
 
+    # Inicialización de la figura polar del Radar de Ultrasonido
     if canvas_radar is None:
         fig_radar = Figure(figsize=(6.5, 5.5), dpi=100, facecolor=BG_CARD)
         ax_radar = fig_radar.add_subplot(111, polar=True)
         ax_radar.set_facecolor(BG_MAIN)
-        ax_radar.set_thetamin(0)
-        ax_radar.set_thetamax(180)
+        ax_radar.set_thetamin(0)                                  # Semicírculo desde 0°
+        ax_radar.set_thetamax(180)                                # hasta 180°
         ax_radar.set_ylim(0, 50)
         ax_radar.set_rticks([10, 20, 30, 40, 50])
         ax_radar.set_thetagrids([0, 25, 50, 75, 100, 125, 150, 175])
@@ -656,6 +738,7 @@ def inicializar_graficas_y_recepcion():
         widget_radar.config(bg=BG_CARD, highlightthickness=0)
         widget_radar.grid(row=0, column=0, padx=10, pady=10, sticky=N + S + E + W)
 
+    # Inicialización de la vista orbital Polo Norte
     if canvas_orbita is None:
         fig_orbita = Figure(figsize=(6.5, 5.5), dpi=100, facecolor=BG_CARD)
         ax_orbita = fig_orbita.add_subplot(111)
@@ -668,7 +751,6 @@ def inicializar_graficas_y_recepcion():
         orbit_plot, = ax_orbita.plot([], [], 'bo-', label='Órbita del satélite', markersize=2)
         orbit_pred_plot, = ax_orbita.plot([], [], color='#22D3EE', linestyle='--', linewidth=1.8, alpha=0.65, label='Predicción (+15 min)')
         last_point_plot = ax_orbita.scatter([], [], color='red', s=50, label='Última posición')
-
         earth_circle = Circle((0, 0), R_EARTH, color='orange', fill=False, label='Superficie terrestre')
         ax_orbita.add_artist(earth_circle)
 
@@ -677,7 +759,7 @@ def inicializar_graficas_y_recepcion():
 
         ax_orbita.set_xlim(-7e6, 7e6)
         ax_orbita.set_ylim(-7e6, 7e6)
-        ax_orbita.set_aspect('equal', 'box')
+        ax_orbita.set_aspect('equal', 'box')                      # Mantiene la Tierra redonda y no deformada como óvalo
         ax_orbita.set_xlabel('X (metros)', color=FG_TEXT, fontsize=8, fontweight='bold')
         ax_orbita.set_ylabel('Y (metros)', color=FG_TEXT, fontsize=8, fontweight='bold')
         ax_orbita.set_title('Órbita Ecuatorial (Vista Polo Norte)', color=FG_TEXT, fontsize=10, fontweight='bold')
@@ -692,10 +774,12 @@ def inicializar_graficas_y_recepcion():
         widget_orbita.config(bg=BG_CARD, highlightthickness=0)
         widget_orbita.grid(row=0, column=0, padx=10, pady=10, sticky=N + S + E + W)
 
+    # Arranca el bucle de actualización de la interfaz una sola vez
     if not actualizacion_programada:
         actualizacion_programada = True
         window.after(100, actualizar_grafica)
 
+    # Arranca el hilo de lectura serie una sola vez (daemon=True hace que muera al cerrar la ventana)
     if not recepcion_iniciada:
         threadRecepcion = threading.Thread(target=recepcion, daemon=True)
         threadRecepcion.start()
@@ -703,8 +787,11 @@ def inicializar_graficas_y_recepcion():
         print('Recepció iniciada')
 
 
-# Cierra (oculta) la gráfica actual y muestra la solicitada en el mismo espacio único
 def mostrar_grafica(tipo):
+    """
+    Los tres paneles de gráficas comparten el mismo espacio en la columna derecha.
+    Esta función oculta los tres y vuelve a mostrar únicamente el solicitado.
+    """
     global grafica_actual
     for frame in (graph_frame, radar_frame, orbita_frame):
         frame.grid_remove()
@@ -719,8 +806,12 @@ def mostrar_grafica(tipo):
     grafica_actual = tipo
 
 
-# --- EXPORTAR PNG + CSV Y LIMPIAR GRÁFICA ---
+# --- FUNCIONES DE EXPORTACIÓN Y LIMPIEZA ---
 def ExportarDatosClick():
+    """
+    Guarda el historial de temperatura en 'datos_temp.csv' y una captura de la
+    gráfica en 'grafica_temp.png' dentro de la misma carpeta que este script.
+    """
     if not eje_x and figure_temp is None:
         messagebox.showwarning("Sin datos", "Todavía no hay datos ni gráfica para exportar.")
         return
@@ -745,6 +836,7 @@ def ExportarDatosClick():
 
 
 def NetejarGraficaClick():
+    """Borra todos los puntos de temperatura y devuelve los ejes al estado inicial."""
     global pausa_en_grafica
     eje_x.clear()
     temperaturas.clear()
@@ -765,14 +857,16 @@ def NetejarGraficaClick():
     registrar_evento("COMANDO", "Gráfica de temperatura reiniciada (Reset)")
 
 
-# --- BOTONES DE TEMPERATURA ---
+# --- ACCIONES DE LOS BOTONES DE TEMPERATURA ---
 def InClick():
+    """Inicia la recepción si no estaba activa y muestra la gráfica de temperatura."""
     inicializar_graficas_y_recepcion()
     mostrar_grafica("TEMP")
     registrar_evento("COMANDO", "Iniciar gráfica y envío de telemetría de temperatura")
 
 
 def PaClick():
+    """Envía código 3 (con reintentos ACK) para que el satélite deje de enviar T/H."""
     global pausa_en_grafica
     pausa_en_grafica = True
     enviar_orden_fiable("3:")
@@ -780,14 +874,16 @@ def PaClick():
 
 
 def ReClick():
+    """Envía código 4 (con reintentos ACK) para que el satélite vuelva a enviar T/H."""
     inicializar_graficas_y_recepcion()
     mostrar_grafica("TEMP")
     enviar_orden_fiable("4:")
     registrar_evento("COMANDO", "Reanudar envío de telemetría")
 
 
-# --- BOTONES DE RADAR ---
+# --- ACCIONES DE LOS BOTONES DE RADAR ---
 def InDistClick():
+    """Muestra el radar y envía código 14 para activar el sensor ultrasónico en el satélite."""
     inicializar_graficas_y_recepcion()
     mostrar_grafica("RADAR")
     enviar_orden_fiable("14:")
@@ -795,19 +891,22 @@ def InDistClick():
 
 
 def PaDistClick():
+    """Envía código 12 para pausar las mediciones del sensor ultrasónico."""
     enviar_orden_fiable("12:")
     registrar_evento("COMANDO", "Detener radar de distancia")
 
 
 def ReDistClick():
+    """Reanuda las mediciones del radar (código 14) y vuelve a mostrar la gráfica polar."""
     inicializar_graficas_y_recepcion()
     mostrar_grafica("RADAR")
     enviar_orden_fiable("14:")
     registrar_evento("COMANDO", "Activar radar de distancia")
 
 
-# --- BOTONES DE ÓRBITA ---
+# --- ACCIONES DE LOS BOTONES DE ÓRBITA ---
 def InOrbitaClick():
+    """Activa la actualización orbital y muestra el panel de simulación."""
     global orbita_pausada
     orbita_pausada = False
     inicializar_graficas_y_recepcion()
@@ -816,12 +915,14 @@ def InOrbitaClick():
 
 
 def PaOrbitaClick():
+    """Congela el dibujo de la órbita (los datos entrantes se ignoran mientras esté pausada)."""
     global orbita_pausada
     orbita_pausada = True
     registrar_evento("COMANDO", "Pausar simulación orbital")
 
 
 def ReOrbitaClick():
+    """Descongela el dibujo de la órbita y muestra su panel."""
     global orbita_pausada
     orbita_pausada = False
     inicializar_graficas_y_recepcion()
@@ -829,7 +930,9 @@ def ReOrbitaClick():
     registrar_evento("COMANDO", "Reanudar simulación orbital")
 
 
+# --- ACCIONES DE CONFIGURACIÓN, SERVO, VENTILADOR Y BUZZER ---
 def CambiarPeriodoTHClick():
+    """Cambia cada cuántos segundos Python dibuja un nuevo punto de temperatura."""
     global INTERVALO
     try:
         nuevo_s = float(periodoTHEntry.get())
@@ -843,6 +946,7 @@ def CambiarPeriodoTHClick():
 
 
 def CambiarIntervaloRadarClick():
+    """Cambia cada cuántos segundos Python actualiza el radar polar."""
     global INTERVALO_RADAR
     try:
         nuevo_s = float(periodoDistEntry.get())
@@ -856,6 +960,7 @@ def CambiarIntervaloRadarClick():
 
 
 def FijarAnguloServoClick():
+    """Envía código 17:<ángulo> para dejar quieto el servo (0-180°) o -1 para barrido automático."""
     try:
         angulo = int(periodoServoEntry.get())
         if angulo < -1 or angulo > 180:
@@ -871,11 +976,16 @@ def FijarAnguloServoClick():
 
 
 def BarridoServoClick():
+    """Devuelve el servomotor al movimiento continuo automático (código 17:-1)."""
     enviar_orden_fiable("17:-1")
     registrar_evento("COMANDO", "Servo en modo barrido automático")
 
 
 def AplicarConfigClick():
+    """
+    Lee el nuevo umbral de temperatura y el modo de cálculo elegido (tierra o satélite),
+    actualiza las líneas rojas de las gráficas y envía ambos parámetros al satélite.
+    """
     global limite_temp, consecutivas_sup
     try:
         limite_temp = float(limiteEntry.get())
@@ -891,7 +1001,7 @@ def AplicarConfigClick():
         linea_limite_media.set_ydata([limite_temp, limite_temp])
         linea_limite_media.set_label(f'Límite ({limite_temp} °C)')
 
-        ajustar_eix_y()  # Reajusta el rang Y tenint en compte dades + nou límit
+        ajustar_eix_y()
 
         for axis in (ax, ax_media):
             leg = axis.legend(loc='upper left', fontsize=7, facecolor=BG_CARD, edgecolor=BORDER_COLOR)
@@ -900,7 +1010,7 @@ def AplicarConfigClick():
         if canvas is not None:
             canvas.draw_idle()
 
-    modo = modo_calculo.get()
+    modo = modo_calculo.get()                                     # 0 = Python calcula la media, 1 = Arduino satélite la calcula
     enviar_orden_fiable(f"9:{modo}")
     enviar_orden_fiable(f"10:{limite_temp}")
     print(f"Configuración aplicada -> Modo: {'Satélite' if modo == 1 else 'Tierra'}, Límite: {limite_temp}")
@@ -908,6 +1018,7 @@ def AplicarConfigClick():
 
 
 def GuardarObservacionClick():
+    """Guarda en el fichero de registro el texto escrito por el usuario en 'Nueva observación'."""
     texto = obsEntry.get().strip()
     if not texto:
         messagebox.showwarning("Observación vacía", "Escribe una observación antes de guardar.")
@@ -918,6 +1029,7 @@ def GuardarObservacionClick():
 
 
 def AlternarVentiladorClick():
+    """Interruptor único para encender (código 21) o apagar (código 22) el ventilador del satélite."""
     global ventilador_encendido
     ventilador_encendido = not ventilador_encendido
     if ventilador_encendido:
@@ -931,6 +1043,7 @@ def AlternarVentiladorClick():
 
 
 def AlternarBuzzerClick():
+    """Interruptor único para silenciar (23:) o volver a habilitar (24:) el zumbador en tierra."""
     global buzzer_silenciado
     buzzer_silenciado = not buzzer_silenciado
     if buzzer_silenciado:
@@ -946,6 +1059,10 @@ def AlternarBuzzerClick():
 
 
 def AbrirConsultaEventos():
+    """
+    Abre una ventana emergente con una tabla (Treeview) que muestra todos los eventos
+    registrados (de más reciente a más antiguo) y permite filtrarlos por tipo y fecha/hora.
+    """
     visor = Toplevel(window)
     visor.title("Registro de Eventos - Estación de Tierra")
     visor.geometry("820x480")
@@ -1019,29 +1136,34 @@ def AbrirConsultaEventos():
     actualizar_tabla()
 
 
-# INTERFAZ GRAFICA
+# =============================================================================
+# CONSTRUCCIÓN DE LA VENTANA PRINCIPAL Y TODOS SUS PANELES
+# =============================================================================
 window = Tk()
 window.title("Estación Terrena - Telemetría Satelital")
-window.geometry("1280x720")                                   # Mida base compatible amb pantalles de portàtil
+window.geometry("1280x720")                                       # Tamaño inicial cómodo para pantallas de portátil
 window.minsize(1100, 680)
 try:
-    window.state('zoomed')                                    # S'obre maximitzada a Windows perquè càpiga tot
+    window.state('zoomed')                                        # Abre la ventana maximizada en Windows
 except Exception:
     pass
 window.configure(bg=BG_MAIN, padx=8, pady=6)
 
-# weight=0 a la columna esquerra perquè cap panell no s'aixafi
-window.rowconfigure(0, weight=0)
-window.rowconfigure(1, weight=0)
-window.rowconfigure(2, weight=0)
-window.rowconfigure(3, weight=0)
-window.rowconfigure(4, weight=0)
-window.rowconfigure(5, weight=0)                              # Nova fila per a "ESTAT EN TEMPS REAL"
-window.rowconfigure(6, weight=1)                              # Espai sobrant flexible a sota per a les gràfiques
+# Configuración del sistema de filas y columnas (grid) de la ventana principal:
+# - Columna 0 (izquierda): paneles de control con ancho fijo mínimo de 350 px
+# - Columna 1 (derecha): se estira para dar el máximo espacio a la gráfica activa
+window.rowconfigure(0, weight=0)                                  # Cabecera y barra KPI superior
+window.rowconfigure(1, weight=0)                                  # Panel de botones Iniciar/Pausar/Reanudar
+window.rowconfigure(2, weight=0)                                  # Panel de modo de cálculo, límite, ventilador y buzzer
+window.rowconfigure(3, weight=0)                                  # Panel de intervalos y control del servo
+window.rowconfigure(4, weight=0)                                  # Panel de registro de eventos y exportación
+window.rowconfigure(5, weight=0)                                  # Panel de LEDs virtuales de estado de sensores
+window.rowconfigure(6, weight=1)                                  # Espacio sobrante flexible para las gráficas
 
-window.columnconfigure(0, weight=0, minsize=350)              # Columna esquerra compacta
-window.columnconfigure(1, weight=1)                           # Columna dreta ampla per a la gràfica
+window.columnconfigure(0, weight=0, minsize=350)
+window.columnconfigure(1, weight=1)
 
+# --- CABECERA (Arriba a la izquierda) ---
 header_frame = Frame(window, bg=BG_MAIN)
 header_frame.grid(row=0, column=0, padx=4, pady=(0, 4), sticky=N + S + E + W)
 
@@ -1065,7 +1187,7 @@ subtituloLabel = Label(
 )
 subtituloLabel.pack(fill=X)
 
-# --- TARGETA DE RESUM EN TEMPS REAL (A DALT DE LES GRÀFIQUES) ---
+# --- BARRA SUPERIOR DE RESUMEN EN TIEMPO REAL (KPIs, ACK y Watchdog) ---
 kpi_frame = Frame(
     window,
     bg=BG_CARD,
@@ -1105,7 +1227,7 @@ Label(kpi_frame, text="ESTAT ENLLAÇ", font=("Segoe UI", 8), bg=BG_CARD, fg=FG_M
 lbl_watchdog = Label(kpi_frame, text="● ESPERANT ENLLAÇ...", font=("Segoe UI", 9, "bold"), bg=BG_CARD, fg=FG_MUTED)
 lbl_watchdog.grid(row=1, column=4)
 
-# Panel de control dividido en 3 bloques (compacto)
+# --- PANEL 1: CONTROL DE GRÁFICAS Y TELEMETRÍA ---
 button_graph_frame = LabelFrame(
     window,
     text="  CONTROL DE GRÁFICAS Y TELEMETRÍA  ",
@@ -1124,7 +1246,7 @@ button_graph_frame.columnconfigure(0, weight=1)
 button_graph_frame.columnconfigure(1, weight=1)
 button_graph_frame.columnconfigure(2, weight=1)
 
-# Bloque 1 - Temperatura
+# Botones de Temperatura
 Label(
     button_graph_frame, text="Temperatura / Telemetría:",
     font=("Segoe UI", 8), bg=BG_CARD, fg=FG_MUTED, anchor=W
@@ -1151,7 +1273,7 @@ ReButton = Button(
 )
 ReButton.grid(row=1, column=2, padx=2, pady=1, sticky=E + W)
 
-# Bloque 2 - Radar de distancia
+# Botones de Radar
 Label(
     button_graph_frame, text="Radar de Ultrasonido:",
     font=("Segoe UI", 8), bg=BG_CARD, fg=FG_MUTED, anchor=W
@@ -1178,7 +1300,7 @@ ReDistButton = Button(
 )
 ReDistButton.grid(row=3, column=2, padx=2, pady=1, sticky=E + W)
 
-# Bloque 3 - Simulación Orbital
+# Botones de Órbita
 Label(
     button_graph_frame, text="Simulación Orbital:",
     font=("Segoe UI", 8), bg=BG_CARD, fg=FG_MUTED, anchor=W
@@ -1205,6 +1327,7 @@ ReOrbitaButton = Button(
 )
 ReOrbitaButton.grid(row=5, column=2, padx=2, pady=1, sticky=E + W)
 
+# --- PANEL 2: PROCESAMIENTO, UMBRAL, VENTILADOR Y BUZZER ---
 config_frame = LabelFrame(
     window,
     text="  PROCESAMIENTO Y UMBRAL DE ALARMA  ",
@@ -1273,6 +1396,7 @@ BuzzerButton = Button(
 )
 BuzzerButton.grid(row=4, column=1, padx=2, pady=2, sticky=E + W)
 
+# --- PANEL 3: INTERVALOS VISUALES Y CONTROL MANUAL DEL SERVO ---
 periodos_frame = LabelFrame(
     window,
     text="  INTERVALOS DE GRÁFICA Y SERVO  ",
@@ -1358,6 +1482,7 @@ BarridoServoButton = Button(
 )
 BarridoServoButton.grid(row=3, column=0, columnspan=3, padx=2, pady=(3, 1), sticky=E + W)
 
+# --- PANEL 4: REGISTRO DE EVENTOS, EXPORTACIÓN Y RESET ---
 eventos_frame = LabelFrame(
     window,
     text="  REGISTRO DE EVENTOS  ",
@@ -1415,7 +1540,7 @@ NetejarButton = Button(
 )
 NetejarButton.grid(row=3, column=1, padx=2, pady=2, sticky=E + W)
 
-# --- NOVA CAPSA: ESTAT EN TEMPS REAL (LEDs virtuals sensors) ---
+# --- PANEL 5: LEDs VIRTUALES DE ESTADO EN TIEMPO REAL ---
 estado_frame = LabelFrame(
     window,
     text="  ESTAT EN TEMPS REAL  ",
@@ -1444,7 +1569,7 @@ lbl_led_hcsr = Label(
 )
 lbl_led_hcsr.grid(row=1, column=0, sticky=W, padx=2, pady=(1, 2))
 
-# Los tres contenedores de gráficas nacen ocultos y se alternan en la columna 1 al pulsar sus botones
+# --- CONTENEDORES DE GRÁFICAS (nacen ocultos; se alternan al pulsar cada botón Iniciar) ---
 graph_frame = LabelFrame(
     window,
     text="  MONITORIZACIÓN EN TIEMPO REAL  ",
@@ -1487,40 +1612,43 @@ orbita_frame = LabelFrame(
 orbita_frame.rowconfigure(0, weight=1)
 orbita_frame.columnconfigure(0, weight=1)
 
-# --- MAP: VISTAS ADICIONALES DE LA ÓRBITA (ESFERA 3D ALTA RESOLUCIÓN CON OCLUSIÓN Y MAPA MUNDI 2D) ---
-RUTA_MAPA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mapa.jpg")  # Ruta exacta en la carpeta del script
-puntos_dibujados = 0                                                  # Contador de puntos ya procesados
-vista_orbita = 0                                                      # 0 = Polo Norte, 1 = 3D, 2 = Mapa
+# --- VISTAS ORBITALES ADICIONALES (ESFERA 3D Y MAPA MUNDI 2D) ---
+RUTA_MAPA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mapa.jpg")
+puntos_dibujados = 0                                              # Permite saber si han llegado nuevos puntos orbitales
+vista_orbita = 0                                                  # 0 = Polo Norte, 1 = Esfera 3D, 2 = Mapa Mundi 2D
 
-decodificar_original = decodificar_orbita_binaria                     # Guarda referencia a la función decodificadora
+# Envuelve la función decodificar_orbita_binaria() para que, cada vez que llegue
+# una posición nueva (y no esté en pausa), la guarde también en puntos_orbita.
+decodificar_original = decodificar_orbita_binaria
 
-def decodificar_orbita_binaria(hex_str):                              # Envoltorio que captura las coordenadas (x, y, z)
-    punto = decodificar_original(hex_str)                             # Llama a la decodificación original
+def decodificar_orbita_binaria(hex_str):
+    punto = decodificar_original(hex_str)
     if not orbita_pausada:
-        puntos_orbita.append(punto)                                   # Añade el punto al historial si no está pausada
-    return punto                                                      # Devuelve el punto al flujo normal
+        puntos_orbita.append(punto)
+    return punto
 
-# 1. VISTA 3D ALTA RESOLUCIÓN CON OCLUSIÓN REALISTA (USANDO set_visible)
-fig_3d = Figure(figsize=(5.5, 5.5), dpi=100, facecolor=BG_CARD)       # Figura 3D grande
-fig_3d.subplots_adjust(left=0.0, right=1.0, bottom=0.0, top=0.93)     # Maximiza tamaño dentro del panel
-canvas_3d = FigureCanvasTkAgg(fig_3d, master=orbita_frame)            # Lienzo Tkinter para el 3D
-ax_3d = fig_3d.add_subplot(111, projection='3d')                      # Ejes tridimensionales
-ax_3d.computed_zorder = False                                         # Control manual de capas
-ax_3d.set_facecolor(BG_CARD)                                          # Fondo oscuro a juego con la interfaz
+# 1. Creación de la esfera terrestre en 3D usando coordenadas esféricas (u, v)
+fig_3d = Figure(figsize=(5.5, 5.5), dpi=100, facecolor=BG_CARD)
+fig_3d.subplots_adjust(left=0.0, right=1.0, bottom=0.0, top=0.93)
+canvas_3d = FigureCanvasTkAgg(fig_3d, master=orbita_frame)
+ax_3d = fig_3d.add_subplot(111, projection='3d')
+ax_3d.computed_zorder = False                                     # Desactiva el orden automático para controlar la oclusión manualmente
+ax_3d.set_facecolor(BG_CARD)
 
-N_LON, N_LAT = 180, 90                                                # Resolución óptima (1 cada 2 grados)
-u = np.linspace(-math.pi, math.pi, N_LON)                             # Longitud de -180° a +180°
-v = np.linspace(0, math.pi, N_LAT)                                    # Latitud de Polo Norte a Polo Sur
-xs = R_EARTH * np.outer(np.cos(u), np.sin(v))                         # Coordenadas X de la esfera terrestre
-ys = R_EARTH * np.outer(np.sin(u), np.sin(v))                         # Coordenadas Y de la esfera terrestre
-zs = R_EARTH * np.outer(np.ones(N_LON), np.cos(v))                    # Coordenadas Z de la esfera terrestre
+N_LON, N_LAT = 180, 90                                            # Malla de 180x90 puntos (1 cada 2 grados)
+u = np.linspace(-math.pi, math.pi, N_LON)                         # Ángulo de longitud (-180° a +180°)
+v = np.linspace(0, math.pi, N_LAT)                                # Ángulo de colatitud (0° Polo Norte a 180° Polo Sur)
+xs = R_EARTH * np.outer(np.cos(u), np.sin(v))                     # Superficie X de la Tierra
+ys = R_EARTH * np.outer(np.sin(u), np.sin(v))                     # Superficie Y de la Tierra
+zs = R_EARTH * np.outer(np.ones(N_LON), np.cos(v))                # Superficie Z de la Tierra
 
-if os.path.exists(RUTA_MAPA):                                         # Carga mapa.jpg desde la carpeta del script
-    img_tierra = mpimg.imread(RUTA_MAPA) / 255.0                      # Normaliza RGB (0-255 -> 0-1)
-    alto_img, ancho_img = img_tierra.shape[0], img_tierra.shape[1]    # Dimensiones de la imagen
-    lon_idx = np.linspace(0, ancho_img - 1, N_LON).astype(int)        # Indexación vectorizada horizontal
-    lat_idx = np.linspace(0, alto_img - 1, N_LAT).astype(int)         # Indexación vectorizada vertical
-    colores_tierra = img_tierra[np.ix_(lat_idx, lon_idx, [0, 1, 2])].transpose(1, 0, 2)  # Matriz RGB
+# Si mapa.jpg existe junto al script, se mapea como textura RGB sobre la esfera 3D
+if os.path.exists(RUTA_MAPA):
+    img_tierra = mpimg.imread(RUTA_MAPA) / 255.0                  # Normaliza los colores de 0..255 a 0..1
+    alto_img, ancho_img = img_tierra.shape[0], img_tierra.shape[1]
+    lon_idx = np.linspace(0, ancho_img - 1, N_LON).astype(int)    # Correspondencia de columnas de imagen con longitudes
+    lat_idx = np.linspace(0, alto_img - 1, N_LAT).astype(int)     # Correspondencia de filas de imagen con latitudes
+    colores_tierra = img_tierra[np.ix_(lat_idx, lon_idx, [0, 1, 2])].transpose(1, 0, 2)
     ax_3d.plot_surface(
         xs, ys, zs,
         facecolors=colores_tierra,
@@ -1529,22 +1657,24 @@ if os.path.exists(RUTA_MAPA):                                         # Carga ma
         alpha=1.0, zorder=1
     )
 else:
+    # Si no se encuentra mapa.jpg, dibuja la Tierra como una esfera azul lisa
     ax_3d.plot_surface(xs, ys, zs, color='#1E40AF', rstride=1, cstride=1, linewidth=0, shade=True, alpha=1.0, zorder=1)
 
-linea_3d, = ax_3d.plot([0], [0], [0], color='#38BDF8', linewidth=3.0, zorder=9, visible=False)       # Estela 3D
-punto_3d, = ax_3d.plot([0], [0], [0], 'o', color='#EF4444', markersize=9, zorder=10, visible=False)  # Punto rojo 3D
+# Elementos gráficos que se mueven en 3D: estela azul, punto rojo actual y predicción cian (+15 min)
+linea_3d, = ax_3d.plot([0], [0], [0], color='#38BDF8', linewidth=3.0, zorder=9, visible=False)
+punto_3d, = ax_3d.plot([0], [0], [0], 'o', color='#EF4444', markersize=9, zorder=10, visible=False)
 linea_pred_3d, = ax_3d.plot([0], [0], [0], color='#22D3EE', linestyle='--', linewidth=2.0, alpha=0.65, zorder=8, visible=False)
 
 ax_3d.set_xlim(-7.2e6, 7.2e6)
 ax_3d.set_ylim(-7.2e6, 7.2e6)
 ax_3d.set_zlim(-7.2e6, 7.2e6)
-ax_3d.set_box_aspect((1, 1, 1))
-ax_3d.set_axis_off()
+ax_3d.set_box_aspect((1, 1, 1))                                   # Proporción cúbica para que la Tierra sea esférica
+ax_3d.set_axis_off()                                              # Oculta los ejes numéricos en la vista 3D
 ax_3d.set_title('Órbita 3D en Tiempo Real', color=FG_TEXT, fontsize=11, fontweight='bold', pad=4)
 canvas_3d.get_tk_widget().config(bg=BG_CARD, highlightthickness=0)
 canvas_3d.draw()
 
-# 2. VISTA MAPA MUNDI 2D CON mapa.jpg
+# 2. Creación del Mapa Mundi 2D (Ground Track en Latitud / Longitud)
 fig_mapa = Figure(figsize=(5.5, 5.5), dpi=100, facecolor=BG_CARD)
 fig_mapa.subplots_adjust(left=0.09, right=0.98, bottom=0.08, top=0.94)
 canvas_mapa = FigureCanvasTkAgg(fig_mapa, master=orbita_frame)
@@ -1568,19 +1698,32 @@ ax_mapa.set_title('Ground Track (Lat / Lon)', color=FG_TEXT, fontsize=11, fontwe
 canvas_mapa.get_tk_widget().config(bg=BG_CARD, highlightthickness=0)
 canvas_mapa.draw()
 
+
 def punto_visible_3d(x, y, z):
+    """
+    Calcula si el satélite en (x, y, z) debe verse o está escondido detrás de la Tierra
+    según el ángulo actual de la cámara 3D (elevación y azimut).
+    """
     elev = math.radians(ax_3d.elev)
     azim = math.radians(ax_3d.azim)
+    # Vector unitario que apunta hacia la cámara del usuario
     cx = math.cos(elev) * math.cos(azim)
     cy = math.cos(elev) * math.sin(azim)
     cz = math.sin(elev)
+    # Producto escalar: si >= 0, el satélite está en la mitad delantera de la esfera
     profundidad = x * cx + y * cy + z * cz
     if profundidad >= 0:
         return True
+    # Si está detrás, solo se ve si sobresale por el borde del disco terrestre
     dist_centro_2d = math.sqrt(max(0.0, (x**2 + y**2 + z**2) - profundidad**2))
     return dist_centro_2d > R_EARTH * 0.98
 
+
 def refrescar_3d_visibilidad(redibujar=True):
+    """
+    Muestra u oculta cada elemento de la vista 3D (estela, punto rojo y proyección
+    de 15 min) dependiendo de qué tramos son visibles desde la cámara actual.
+    """
     if len(puntos_orbita) == 0:
         return
     ultimos = puntos_orbita[-4:]
@@ -1613,13 +1756,22 @@ def refrescar_3d_visibilidad(redibujar=True):
     if redibujar:
         canvas_3d.draw_idle()
 
+
 def al_girar_3d(event):
+    """Evento del ratón: cuando el usuario gira el globo 3D, recalcula la oclusión al instante."""
     if vista_orbita == 1 and event.inaxes == ax_3d:
         refrescar_3d_visibilidad(redibujar=False)
 
+
 canvas_3d.mpl_connect('motion_notify_event', al_girar_3d)
 
+
 def actualizar_vistas_orbita():
+    """
+    Se ejecuta cada 500 ms. Cuando han llegado nuevas posiciones orbitales, actualiza:
+      - La estela amarilla y el punto rojo en el Mapa Mundi 2D (convirtiendo X,Y,Z a Lat/Lon)
+      - La proyección futura (+15 min) en Polo Norte, 3D y Mapa Mundi
+    """
     global puntos_dibujados
     if not orbita_pausada and len(puntos_orbita) > puntos_dibujados:
         puntos_dibujados = len(puntos_orbita)
@@ -1631,8 +1783,9 @@ def actualizar_vistas_orbita():
 
         for x, y, z in ultimos_puntos:
             r = math.sqrt(x**2 + y**2 + z**2)
-            lat = math.degrees(math.asin(z / r))
-            lon = math.degrees(math.atan2(y, x))
+            lat = math.degrees(math.asin(z / r))                  # Latitud en grados (-90° a +90°)
+            lon = math.degrees(math.atan2(y, x))                  # Longitud en grados (-180° a +180°)
+            # Si el satélite cruza el meridiano ±180°, inserta NaN para no cruzar el mapa con una línea horizontal
             if lon_anterior is not None and abs(lon - lon_anterior) > 180:
                 lons.append(float('nan'))
                 lats.append(float('nan'))
@@ -1640,11 +1793,10 @@ def actualizar_vistas_orbita():
             lats.append(lat)
             lon_anterior = lon
 
-        # Projecció futura (+15 min) per a Polo Norte i Mapa Mundi
+        # Calcula y dibuja la proyección futura (+15 min) en Polo Norte y Mapa Mundi
         if len(puntos_orbita) >= 2:
             pred_pts = calcular_prediccion_orbita(puntos_orbita[-2], puntos_orbita[-1], minutos=15, pasos=40)
             if pred_pts:
-                # 1. Vista Polo Norte
                 if orbit_pred_plot is not None:
                     px = [ultimos_puntos[-1][0]] + [p[0] for p in pred_pts]
                     py = [ultimos_puntos[-1][1]] + [p[1] for p in pred_pts]
@@ -1652,7 +1804,6 @@ def actualizar_vistas_orbita():
                     if canvas_orbita is not None:
                         canvas_orbita.draw_idle()
 
-                # 2. Vista Mapa Mundi (amb salt de línia si creua el meridià ±180°)
                 pred_lons = [lons[-1]]
                 pred_lats = [lats[-1]]
                 lon_ant = lons[-1]
@@ -1675,7 +1826,9 @@ def actualizar_vistas_orbita():
 
     window.after(500, actualizar_vistas_orbita)
 
+
 def cambiar_vista_orbita():
+    """Rota cíclicamente entre las tres vistas orbitales: Polo Norte -> 3D -> Mapa Mundi."""
     global vista_orbita
     if canvas_orbita is None:
         return
@@ -1690,8 +1843,14 @@ def cambiar_vista_orbita():
         canvas_mapa.draw_idle()
     registrar_evento("COMANDO", f"Cambio de vista orbital a {nombres_vistas[vista_orbita]}")
 
-Button(orbita_frame, text="Cambiar Vista (Polo Norte / 3D / Mapa)", font=FONT_BTN, bg=BTN_PRIMARY, fg=FG_TEXT, relief=FLAT, cursor="hand2", command=cambiar_vista_orbita).grid(row=1, column=0, padx=10, pady=6, sticky=E + W)
-window.after(500, actualizar_vistas_orbita)
 
-window.after(200, revisar_alarmas)
-window.mainloop()
+Button(
+    orbita_frame, text="Cambiar Vista (Polo Norte / 3D / Mapa)",
+    font=FONT_BTN, bg=BTN_PRIMARY, fg=FG_TEXT, relief=FLAT,
+    cursor="hand2", command=cambiar_vista_orbita
+).grid(row=1, column=0, padx=10, pady=6, sticky=E + W)
+
+# --- ARRANQUE DE LOS BUCLES PERIÓDICOS Y LA VENTANA ---
+window.after(500, actualizar_vistas_orbita)                       # Revisa nuevas posiciones orbitales cada 500 ms
+window.after(200, revisar_alarmas)                                # Revisa la cola de alarmas cada 200 ms
+window.mainloop()                                                 # Mantiene la ventana abierta respondiendo a clics y eventos

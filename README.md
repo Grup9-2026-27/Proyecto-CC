@@ -13,11 +13,11 @@ Para llevar a cabo esta parte del proyecto, se han ampliado los tres códigos qu
 
 El primer código de Arduino corresponde al Arduino Satélite, que actúa como transmisor. Su función principal es recopilar los datos de temperatura, humedad, distancia y órbita y enviarlos a través del canal de comunicación mySerial. De esta manera, el satélite puede transmitir la información a la estación terrestre.
 
-El segundo código corresponde al Arduino Tierra, que funciona como receptor. Este dispositivo se comunica con el satélite, recibe los datos transmitidos mediante mySerial y permite que la información llegue al ordenador para su posterior procesamiento y visualización. También incluye el sistema de alarmas, que consisten en el encendido de un led si se detectan fallos en la comunicación entre Arduinos, en el sensor de temperatura y humedad o en el sensor ultrasónico (cada tipo de fallo tiene su propio led), además de la activación de una alarma sonora si el usuario no muestra señales de haber visto el aviso que aparece en la interfaz grafica.
+El segundo código corresponde al Arduino Tierra, que funciona como receptor. Este dispositivo se comunica con el satélite, recibe los datos transmitidos mediante mySerial y permite que la información llegue al ordenador para su posterior procesamiento y visualización. También incluye el sistema de alarmas, que consisten en el encendido de un led si se detectan fallos en la comunicación entre Arduinos, en el sensor de temperatura y humedad o en el sensor ultrasónico (cada tipo de fallo tiene su propio led), además de la activación de una alarma sonora si el usuario no muestra señales de haber visto el aviso que aparece en la interfaz gráfica. También se muestra en la interfaz un botón para silenciar el buzzer si el usuario no quiere que suene, de esta manera se evitan molestias o interrupciones.
 
-Por último, el código desarrollado en Python establece la comunicación entre el ordenador y el Arduino Tierra. Además, se encarga de configurar y controlar una interfaz gráfica de usuario, diseñada para facilitar la interacción con el sistema. Mediante esta interfaz el usuario puede consultar y controlar la información recibida además de confirmar la visualización de las alarmas. Algunos de los controles que aparecen en esta interfaz son la posibilidad de iniciar, pausar y reanudar la entrada de datos del sensor de humedad y temperatura, decidir donde se realiza el cálculo de la media de temperaturas. En esta versión la interfaz también incluye un radar que muestra la proximidad de objetos a tiempo real, una representación del movimiento orbital del satélite alrededor de la Tierra y la posibilidad de ver una ventana con la lista de sucesos.
+Por último, el código desarrollado en Python establece la comunicación entre el ordenador y el Arduino Tierra. Además, se encarga de configurar y controlar una interfaz gráfica de usuario, diseñada para facilitar la interacción con el sistema. Mediante esta interfaz el usuario puede consultar y controlar la información recibida además de confirmar la visualización de las alarmas y del malfuncionamiento de los sensores. Algunos de los controles que aparecen en esta interfaz son la posibilidad de iniciar, pausar y reanudar la entrada de datos del sensor de humedad y temperatura y decidir dónde se realiza el cálculo de la media de temperaturas. La interfaz también incluye un radar que muestra la proximidad de objetos a tiempo real, con un cambio de color en el radar cuando hay algo que se aproxima más de lo previsto, una representación del movimiento orbital del satélite alrededor de la Tierra, tanto vista desde el polo norte (para ver la órbita del satélite), en 3D para observar donde esta en tiempo real y finalmente en un mapa en 2D para visualizar por donde pasa, además de una linea que predice donde deberá situarse el satélite en los próximos envios. La interfaz proporciona unos botones para poder modificar el periodo de envío de datos tanto de temperatura como de radar de distancia, además de poder direccionar el servomotor en un ángulo en específico si hay alguna emergencia.  Para terminar, en la interfaz aparece un botón para activar y desactivar un ventilador que sirve como método refrigerante del satélite si la temperatura supera un límite establecido por el usuario. Este ventilador también se puede manipular manualmente.
 
-Además de los tres códigos principales, el proyecto incluye cuatro tests unitarios cuyo objetivo es comprobar que los diferentes componentes de los códigos de Arduino funcionan correctamente y que las conexiones necesarias están bien establecidas. Estos tests permiten verificar el funcionamiento de los elementos individuales del sistema y detectar posibles errores antes de realizar pruebas del conjunto completo.
+Además de los tres códigos principales, el proyecto incluye nueve tests unitarios cuyo objetivo es comprobar que los diferentes componentes de los códigos de Arduino funcionan correctamente y que las conexiones necesarias están bien establecidas. Estos tests permiten verificar el funcionamiento de los elementos individuales del sistema y detectar posibles errores antes de realizar pruebas del conjunto completo.
 
 Los cuatro tests unitarios desarrollados en la versión 1 del proyecto son los siguientes:
 
@@ -42,7 +42,7 @@ En la versión 2 se desarrollaron nuevos tests unitarios para comprobar el corre
 
   - Alarma por fallo del sensor ultrasónico: valida que el sistema dispara el aviso correspondiente ante fallos o lecturas fuera de rango en el sensor de distancia.
 
-Para la versión 3 no ha sido necesaria la creación de ningun test unitario ya que las nuevas incorporaciones se encuentran mayoritariamente en la interfaz gráfica y la comprobación de la correcta comunicación entre Arduinos a través del LoRa se realiza con el test unitario de alarma por fallo de comunicación.
+Para las versiones 3 y 4 no ha sido necesaria la creación de ningun test unitario ya que las nuevas incorporaciones se encuentran mayoritariamente en la interfaz gráfica y la comprobación de la correcta comunicación entre Arduinos a través del LoRa se realiza con el test unitario de alarma por fallo de comunicación.
 
 La integración de los tres códigos constituye la base del funcionamiento del proyecto. Para conseguirlo, es necesario que los dos programas de Arduino gestionen correctamente la transmisión y recepción de los datos, mientras que Python se encarga de interpretar la información recibida y presentarla de manera visual y accesible. Asimismo, los tests unitarios permiten comprobar por separado el funcionamiento de los componentes principales y facilitan la identificación de posibles fallos.
 
@@ -63,15 +63,19 @@ El uso de la IA se ha estructurado en los siguientes puntos clave:
   - comando.substring( , ).toInt(): Para extraer y convertir a un número entero el código de la orden recibida.
 
   - enviarMensaje(" " + String() + " " + String() + " " + String()): Para enviar un string a partir de una función de una manera más eficiente.
+  
+  En la cuarta versión la IA nos ha ayudado a escribir los códigos del ventilador y varias de las nuevas incorporaciones en la interfaz gráfica.
 
 - Resolución de bloqueos en algunos pasos: En las etapas más avanzadas, recurrimos a la IA cuando no sabíamos qué función o estructura utilizar. 
 
-- Detección de errores: Utilizamos la IA como asistente de depuración cuando el código presentaba fallos. La IA nos ayudó a identificar posibles orígenes del problema y nos ofreció alternativas para solucionarlos.
+- Detección de errores: Utilizamos la IA como asistente de depuración cuando el código presentaba fallos. Esta nos ayudó a identificar posibles orígenes del problema y nos ofreció alternativas para solucionarlos.
 
 - Comentarios: Hemos utilizado la Inteligencia Artificial para ayudarnos a redactar los comentarios del código de Python ya que, debido a su complejidad, consideramos que requería explicaciones detalladas. Para ello, hemos consultado el funcionamiento de algunas funciones y utilizado las explicaciones obtenidas para documentar el código de forma clara y extensa, facilitando su comprensión.
 
 En conclusión, la Inteligencia Artificial ha actuado como una herramienta de ayuda cuando encontrábamos errores de código y nos ha permitido entender en profundidad el funcionamiento de este.
 
 ENLACE DE VÍDEO
+
+En este vídeo se muestra el funcionamiento del montaje de los arduinos y de la interfaz gráfica:
 https://drive.google.com/file/d/1-IIMGrxBGVA5DWlYN-pBIOmRNnj4HoID/view?usp=drive_link
 
